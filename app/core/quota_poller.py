@@ -11,7 +11,14 @@ from typing import Any
 
 from ..adapters import browser_takeover, nlm_py_adapter, official_api
 from ..config import get_db_path
-from ..db import execute, fetch_all, fetch_one, get_settings_map, set_settings_map
+from ..db import (
+    execute,
+    fetch_all,
+    fetch_one,
+    get_settings_map,
+    prune_old_quota_snapshots,
+    set_settings_map,
+)
 from .drive_hub import backup_sqlite_to_drive
 
 logger = logging.getLogger(__name__)
@@ -224,6 +231,12 @@ async def _maybe_run_daily_backup(*, db_path: Path | None = None) -> None:
             resolved_db = db_path or get_db_path()
             await asyncio.to_thread(backup_sqlite_to_drive, resolved_db, hub_root, keep=14)
             await set_settings_map({"last_backup_at": datetime.now().isoformat(timespec="seconds")}, db_path=db_path)
+            try:
+                deleted = await prune_old_quota_snapshots(keep_per_account=200, db_path=db_path)
+                if deleted:
+                    logger.info("Pruned %d old quota snapshots (keep=200/account)", deleted)
+            except Exception as prune_exc:  # noqa: BLE001
+                logger.warning("Quota snapshot prune skipped: %s", prune_exc)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Daily Drive backup skipped: %s", exc)
 

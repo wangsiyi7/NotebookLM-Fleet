@@ -480,5 +480,95 @@ async def fleet_bridge_job_status(job_id: str | None = None, limit: int = 20) ->
     return {"jobs": await cloud_bridge_engine.list_jobs(limit=limit)}
 
 
+@mcp.tool()
+async def fleet_bridge_generate_colab(
+    source_paths: list[str],
+    direction: str = "baidu_to_gdrive",
+    target_dir: str = "",
+    preserve_tree: bool = True,
+    skip_existing: bool = True,
+    title: str = "",
+    daily_limit_gb: int = 700,
+) -> dict[str, Any]:
+    """Generate a zero-VPN Google Colab (.ipynb) cloud transfer notebook, save to Drive Hub 04_Colab_Jobs, and record it in colab_jobs."""
+    await _ensure_ready()
+    from .core.colab_bridge import create_and_save_colab_job
+
+    res = await create_and_save_colab_job(
+        direction=direction,
+        source_paths=source_paths,
+        target_dir=target_dir,
+        title=title,
+        preserve_tree=preserve_tree,
+        skip_existing=skip_existing,
+        daily_limit_gb=daily_limit_gb,
+        save_to_gdrive=True,
+    )
+    return {
+        "ok": True,
+        "job_id": res["job_id"],
+        "direction": res["direction"],
+        "target_dir": res["target_dir"],
+        "filename": res["filename"],
+        "saved_path": res["saved_path"],
+        "drive_relative_path": res["drive_relative_path"],
+        "cell_count": res["cell_count"],
+        "colab_url": res["colab_url"],
+    }
+
+
+@mcp.tool()
+async def fleet_colab_jobs(job_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+    """List or inspect persisted Google Colab cloud transfer jobs with automatic Google Drive receipt reconciliation."""
+    await _ensure_ready()
+    from .core.colab_bridge import get_colab_job_detail, list_colab_jobs_with_reconcile
+
+    if job_id:
+        return await get_colab_job_detail(job_id)
+    return await list_colab_jobs_with_reconcile(limit=limit, reconcile=True)
+
+
+@mcp.tool()
+async def fleet_bridge_openlist_copy(
+    source_paths: list[str],
+    direction: str = "baidu_to_gdrive",
+    target_subdir: str = "",
+) -> dict[str, Any]:
+    """Dispatch a server-to-server copy job to a configured remote OpenList instance."""
+    await _ensure_ready()
+    import posixpath
+    from .adapters.baidupan_adapter import normalize_pan_path
+    from .adapters.openlist_adapter import normalize_mount_join, openlist_client
+
+    settings = await get_settings_map()
+    base_url = (settings.get("openlist_base_url") or "").strip()
+    token = (settings.get("openlist_token") or "").strip()
+    if not base_url:
+        raise ValueError("尚未配置 openlist_base_url")
+    baidu_mount = settings.get("openlist_baidu_mount") or "/baidu"
+    gdrive_mount = settings.get("openlist_gdrive_mount") or "/gdrive"
+
+    dst_mount = gdrive_mount if direction == "baidu_to_gdrive" else baidu_mount
+    src_mount = baidu_mount if direction == "baidu_to_gdrive" else gdrive_mount
+    default_sub = (
+        settings.get("baidupan_default_gdrive_subdir", "百度网盘同步")
+        if direction == "baidu_to_gdrive"
+        else settings.get("baidupan_default_upload_dir", "/NotebookLM_同步")
+    )
+    dst_dir = normalize_mount_join(dst_mount, (target_subdir or "").strip() or default_sub)
+    grouped: dict[str, list[str]] = {}
+    for raw in source_paths:
+        norm = normalize_pan_path(raw)
+        if norm == "/":
+            raise ValueError("请选择具体文件或子目录")
+        src_dir = normalize_mount_join(src_mount, posixpath.dirname(norm))
+        grouped.setdefault(src_dir, []).append(posixpath.basename(norm.rstrip("/")))
+    results = []
+    for sdir, names in grouped.items():
+        resp = await openlist_client.copy_paths(base_url, token, src_dir=sdir, dst_dir=dst_dir, names=names)
+        results.append({"src_dir": sdir, "dst_dir": dst_dir, "names": names, "resp": resp})
+    return {"ok": True, "dispatched": results}
+
+
 if __name__ == "__main__":
     mcp.run()

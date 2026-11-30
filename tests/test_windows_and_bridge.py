@@ -862,3 +862,520 @@ def test_studio_language_normalization_and_cinematic_fallback(
         assert done_row is not None and done_row["status"] == "done"
         art_row = asyncio.run(fetch_one("SELECT notebook_id FROM artifacts WHERE task_id = ?", (failed_tid,)))
         assert art_row is not None and art_row["notebook_id"] == nb_id
+
+
+def test_cloud_bridge_three_engines_retry_colab_and_openlist(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast
+    import httpx
+    from app.adapters import baidupan_adapter as bpa
+    from app.adapters.openlist_adapter import OpenListClient, normalize_mount_join, openlist_client
+    from app.core.cloud_bridge import _win_long_path, cloud_bridge_engine
+    from app.core.colab_bridge import generate_colab_notebook
+
+    # 1. baidu_sign2 deterministic output & _win_long_path behavior
+    sig = bpa.baidu_sign2("abc", "123")
+    assert sig and sig == bpa.baidu_sign2("abc", "123")
+    deep_path = isolated_env["lib"] / ("very_long_segment_" * 16) / "file.pdf"
+    long_str = _win_long_path(deep_path)
+    if sys.platform == "win32":
+        assert long_str.startswith("\\\\?\\")
+
+    # 2. _request_json retry recovery + pooled client reuse + iter_walk_files fault tolerance
+    auth_mgr = bpa.BaiduAuthManager(auth_file=isolated_env["data"] / "baidupan_auth.json")
+    auth_mgr.import_cookie_string("BDUSS=secret_bduss_should_never_leak; STOKEN=secret_stoken_999")
+    client = bpa.BaiduPanClient(auth=auth_mgr, direct_connect=True)
+
+    call_log: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=httpx.Request("GET", "https://pan.baidu.com"), response=httpx.Response(self.status_code))
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _PooledFakeHttpClient:
+        def __init__(self) -> None:
+            self.is_closed = False
+            self.requests = 0
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> _FakeResp:
+            self.requests += 1
+            call_log.append(f"{method} {url}")
+            params = kwargs.get("params") or {}
+            if self.requests == 1:
+                raise httpx.ConnectError("transient TUN hiccup")
+            if "gettemplatevariable" in url:
+                return _FakeResp(200, {"errno": 0, "result": {"bdstoken": "bds_1", "username": "svip10_user"}})
+            if "api/list" in url:
+                d = params.get("dir")
+                if d == "/":
+                    return _FakeResp(200, {"errno": 0, "list": [{"fs_id": 1, "path": "/Course", "server_filename": "Course", "size": 0, "isdir": 1}]})
+                if d == "/Course":
+                    return _FakeResp(200, {"errno": 0, "list": [
+                        {"fs_id": 2, "path": "/Course/ok_dir", "server_filename": "ok_dir", "size": 0, "isdir": 1},
+                        {"fs_id": 3, "path": "/Course/bad_dir", "server_filename": "bad_dir", "size": 0, "isdir": 1},
+                    ]})
+                if d == "/Course/ok_dir":
+                    return _FakeResp(200, {"errno": 0, "list": [{"fs_id": 4, "path": "/Course/ok_dir/notes.md", "server_filename": "notes.md", "size": 12, "isdir": 0}]})
+                if d == "/Course/bad_dir":
+                    raise httpx.ConnectError("subfolder unreachable")
+            return _FakeResp(200, {"errno": 0})
+
+    pooled = _PooledFakeHttpClient()
+    monkeypatch.setattr(client, "_get_web_client", lambda: pooled)
+
+    async def _test_async_ops() -> None:
+        monkeypatch.setattr(bpa, "_RETRY_BACKOFFS", (0.01, 0.01))
+        info = await client.get_user_info()
+        assert info["baidu_name"] == "svip10_user"
+        assert pooled.requests == 3  # 1st failed, 2nd tpl ok, 3rd loginStatus ok
+
+        dir_errors: list[str] = []
+        yielded: list[str] = []
+        async for item in client.iter_walk_files("/Course", on_dir_error=lambda d, _e: dir_errors.append(d)):
+            yielded.append(item.path)
+        assert yielded == ["/Course/ok_dir/notes.md"]
+        assert dir_errors == ["/Course/bad_dir"]
+
+        # 3. Sliced upload (> threshold): rapid match & full 3-step precreate -> superfile2 -> create
+        big_file = isolated_env["lib"] / "资料库" / "big_dummy.bin"
+        big_file.write_bytes(b"A" * 128)
+        monkeypatch.setattr(bpa, "SLICE_UPLOAD_THRESHOLD", 64)
+        monkeypatch.setattr(bpa, "SLICE_SIZE", 64)
+
+        steps_seen: list[str] = []
+
+        async def _mock_req_json(method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+            if "precreate" in url:
+                steps_seen.append("precreate")
+                return {"errno": 0, "return_type": 1, "uploadid": "uid_abc"}
+            if "api/create" in url:
+                steps_seen.append("create")
+                return {"errno": 0, "path": "/up/big_dummy.bin"}
+            return {"errno": 0}
+
+        monkeypatch.setattr(client, "_request_json", _mock_req_json)
+
+        class _FakeSuperResp:
+            status_code = 200
+            def raise_for_status(self) -> None:
+                return None
+            def json(self) -> dict[str, Any]:
+                return {"md5": "abc"}
+
+        class _FakeSuperClient:
+            async def __aenter__(self) -> Any:
+                return self
+            async def __aexit__(self, *_a: Any) -> None:
+                return None
+            async def post(self, url: str, **kwargs: Any) -> _FakeSuperResp:
+                steps_seen.append(f"part_{kwargs['params']['partseq']}")
+                return _FakeSuperResp()
+
+        monkeypatch.setattr(bpa.httpx, "AsyncClient", lambda **_kw: _FakeSuperClient())
+        res_up = await client.upload_file(big_file, "/up/big_dummy.bin")
+        assert res_up["errno"] == 0
+        assert "precreate" in steps_seen and "part_0" in steps_seen and "part_1" in steps_seen and "create" in steps_seen
+
+        # Rapid upload hit (秒传 return_type=2) skips superfile2 & create
+        steps_seen.clear()
+        async def _mock_rapid(method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+            steps_seen.append("rapid_precreate")
+            return {"errno": 0, "return_type": 2}
+        monkeypatch.setattr(client, "_request_json", _mock_rapid)
+        await client.upload_file(big_file, "/up/rapid.bin")
+        assert steps_seen == ["rapid_precreate"]
+
+    asyncio.run(_test_async_ops())
+
+    # 4. Colab notebook generation: valid nbformat v4 + AST parses + zero plaintext secrets
+    nb_res = generate_colab_notebook(
+        direction="baidu_to_gdrive",
+        source_paths=["/易·太极/课程"],
+        target_dir="百度网盘同步",
+    )
+    assert nb_res["notebook"]["nbformat"] == 4
+    ast.parse(nb_res["script_preview"])
+    raw_nb_json = json.dumps(nb_res["notebook"], ensure_ascii=False)
+    assert "secret_bduss_should_never_leak" not in raw_nb_json
+    assert "BAIDU_COOKIE" in raw_nb_json
+
+    # 5. API routes for Colab, OpenList & Bridge Status
+    monkeypatch.setattr(bpa, "auth_manager", auth_mgr)
+    monkeypatch.setattr(bpa.baidu_client, "auth", auth_mgr)
+
+    async def _fake_probe() -> dict[str, Any]:
+        return {"control_ok": True, "data_plane_ok": False, "fake_ip_detected": True, "hint": "TUN blocked"}
+
+    monkeypatch.setattr(bpa.baidu_client, "probe_connectivity", _fake_probe)
+    monkeypatch.setattr(bpa.baidu_client, "get_user_info", lambda: asyncio.sleep(0, result={"baidu_name": "vip"}))
+    monkeypatch.setattr(bpa.baidu_client, "get_quota", lambda: asyncio.sleep(0, result={"total_gb": 5000, "used_gb": 100, "free_gb": 4900, "used_percent": 2.0}))
+
+    called_copy: list[dict[str, Any]] = []
+    async def _fake_ping(base_url: str, token: str = "") -> dict[str, Any]:
+        return {"reachable": True, "base_url": base_url, "username": "admin", "mounts": ["/baidu", "/gdrive"]}
+    async def _fake_copy(base_url: str, token: str, *, src_dir: str, dst_dir: str, names: list[str]) -> dict[str, Any]:
+        called_copy.append({"base_url": base_url, "src_dir": src_dir, "dst_dir": dst_dir, "names": names})
+        return {"code": 200, "message": "success"}
+
+    monkeypatch.setattr(openlist_client, "ping_and_status", _fake_ping)
+    monkeypatch.setattr(openlist_client, "copy_paths", _fake_copy)
+    monkeypatch.setattr(openlist_client, "list_copy_tasks", lambda *_a, **_kw: asyncio.sleep(0, result={"undone": [], "done": []}))
+
+    with TestClient(app) as api_client:
+        r_st = api_client.get("/api/bridge/status?live_check=true")
+        assert r_st.status_code == 200
+        assert r_st.json()["baidu"]["connectivity"]["fake_ip_detected"] is True
+        assert "colab" in r_st.json() and "openlist" in r_st.json()
+
+        r_col = api_client.post(
+            "/api/bridge/colab/generate",
+            json={"direction": "baidu_to_gdrive", "source_paths": ["/Course/ok_dir"], "target_dir": "同步课程"},
+        )
+        assert r_col.status_code == 200
+        fname = r_col.json()["filename"]
+        assert fname.endswith(".ipynb")
+        assert "secret_bduss_should_never_leak" not in r_col.json()["script_preview"]
+
+        r_dl = api_client.get(f"/api/bridge/colab/download/{fname}")
+        assert r_dl.status_code == 200
+        assert r_dl.json()["nbformat"] == 4
+
+        assert api_client.get("/api/bridge/colab/download/..%2Fevil.ipynb").status_code in (400, 404)
+
+        r_ck = api_client.post("/api/bridge/colab/cookie-header")
+        assert r_ck.status_code == 200
+        assert "secret_bduss_should_never_leak" in r_ck.json()["cookie_header"]
+
+        r_cfg = api_client.post(
+            "/api/bridge/openlist/config",
+            json={"base_url": "https://ol.example.com", "token": "tok-1", "baidu_mount": "/baidu", "gdrive_mount": "/gdrive"},
+        )
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["ping"]["reachable"] is True
+
+        r_cp = api_client.post(
+            "/api/bridge/openlist/copy",
+            json={"direction": "baidu_to_gdrive", "source_paths": ["/易·太极/课程/讲义.pdf"], "target_subdir": "百度同步"},
+        )
+        assert r_cp.status_code == 200
+        assert called_copy[0]["src_dir"] == normalize_mount_join("/baidu", "/易·太极/课程")
+        assert called_copy[0]["dst_dir"] == normalize_mount_join("/gdrive", "百度同步")
+        assert called_copy[0]["names"] == ["讲义.pdf"]
+
+
+def test_colab_standalone_module_lifecycle_and_receipt_reconcile(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast
+    from app.adapters import baidupan_adapter as bpa
+    from app.api import colab as colab_api
+
+    auth_mgr = bpa.BaiduAuthManager(auth_file=isolated_env["data"] / "baidupan_auth.json")
+    auth_mgr.import_cookie_string("BDUSS=standalone_secret_bduss_val; STOKEN=standalone_secret_stoken_val")
+    monkeypatch.setattr(bpa, "auth_manager", auth_mgr)
+    monkeypatch.setattr(colab_api, "auth_manager", auth_mgr)
+    monkeypatch.setattr(
+        colab_api.baidu_client,
+        "get_user_info",
+        lambda: asyncio.sleep(0, result={"baidu_name": "svip10_ultra"}),
+    )
+
+    with TestClient(app) as client:
+        # 1. Overview & Defaults update
+        r_ov = client.get("/api/colab/overview?live_check=true")
+        assert r_ov.status_code == 200
+        ov = r_ov.json()
+        assert ov["baidu"]["authenticated"] is True
+        assert ov["baidu"]["has_stoken"] is True
+        assert ov["defaults"]["daily_limit_gb"] == 700
+        assert ov["gdrive"]["jobs_dir"].endswith("04_Colab_Jobs")
+
+        r_def = client.put(
+            "/api/colab/defaults",
+            json={
+                "workers": 6,
+                "parallel_ranges": 8,
+                "daily_limit_gb": 680,
+                "secret_configured": True,
+                "default_gdrive_subdir": "Colab专线同步",
+            },
+        )
+        assert r_def.status_code == 200
+        assert r_def.json()["defaults"]["workers"] == 6
+        assert r_def.json()["defaults"]["daily_limit_gb"] == 680
+        assert r_def.json()["defaults"]["secret_configured"] is True
+
+        # 2. Generate standalone Colab job + verify .ipynb, AST, daily_limit_gb, zero secrets
+        r_gen = client.post(
+            "/api/colab/jobs/generate",
+            json={
+                "direction": "baidu_to_gdrive",
+                "source_paths": ["/易·太极/离·学习课程"],
+                "target_dir": "Colab专线同步",
+                "title": "易太极离宫迁移",
+                "exclude_patterns": ["*.tmp", "*.aria2"],
+            },
+        )
+        assert r_gen.status_code == 200
+        gen = r_gen.json()
+        job_id = gen["job_id"]
+        fname = gen["filename"]
+        saved_path = Path(gen["saved_path"])
+        assert job_id.startswith("CB-")
+        assert fname.endswith(".ipynb") and saved_path.is_file()
+        assert gen["notebook"]["nbformat"] == 4
+        assert gen["job"]["workers"] == 6
+        assert gen["job"]["daily_limit_gb"] == 680
+
+        script_src = gen["script_preview"]
+        ast.parse(script_src)
+        assert "standalone_secret_bduss_val" not in json.dumps(gen["notebook"], ensure_ascii=False)
+        assert "standalone_secret_stoken_val" not in json.dumps(gen["notebook"], ensure_ascii=False)
+        from app.core.colab_bridge import _extract_config_from_notebook
+        parsed_cfg = _extract_config_from_notebook(gen["notebook"])
+        assert parsed_cfg["daily_limit_gb"] == 680
+        assert parsed_cfg["exclude_patterns"] == ["*.tmp", "*.aria2"]
+        assert parsed_cfg["receipt_drive_rel_path"].endswith(f"manifests/{job_id}.json")
+
+        # 3. Download .ipynb & loopback cookie-header
+        r_dl = client.get(f"/api/colab/files/{fname}/download")
+        assert r_dl.status_code == 200
+        assert r_dl.json()["nbformat"] == 4
+        assert client.get("/api/colab/files/..%2Fbad.ipynb/download").status_code in (400, 404)
+
+        r_ck = client.post("/api/colab/cookie-header")
+        assert r_ck.status_code == 200
+        assert "standalone_secret_bduss_val" in r_ck.json()["cookie_header"]
+
+        # 4. Simulated Colab cloud execution receipt -> auto reconcile via /refresh & /jobs
+        manifest_file = isolated_env["hub"] / "04_Colab_Jobs" / "manifests" / f"{job_id}.json"
+        manifest_file.parent.mkdir(parents=True, exist_ok=True)
+        manifest_file.write_text(
+            json.dumps(
+                {
+                    "job_id": job_id,
+                    "direction": "baidu_to_gdrive",
+                    "target_dir": "Colab专线同步",
+                    "completed": 14,
+                    "skipped": 2,
+                    "failed": 0,
+                    "bytes": 1073741824,
+                    "elapsed_sec": 42.5,
+                    "paused_for_daily_limit": False,
+                    "errors": [],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        r_ref = client.post(f"/api/colab/jobs/{job_id}/refresh")
+        assert r_ref.status_code == 200
+        ref_job = r_ref.json()["job"]
+        assert ref_job["status"] == "completed"
+        assert ref_job["completed_files"] == 14
+        assert ref_job["skipped_files"] == 2
+        assert ref_job["transferred_bytes"] == 1073741824
+
+        r_list = client.get("/api/colab/jobs")
+        assert r_list.status_code == 200
+        assert any(j["job_id"] == job_id and j["status"] == "completed" for j in r_list.json()["jobs"])
+
+        r_det = client.get(f"/api/colab/jobs/{job_id}")
+        assert r_det.status_code == 200
+        assert "run_colab_sync" in r_det.json()["script_preview"]
+
+        # 5. Delete record + file
+        r_del = client.delete(f"/api/colab/jobs/{job_id}?delete_file=true")
+        assert r_del.status_code == 200
+        assert r_del.json()["file_deleted"] is True
+        assert not saved_path.exists()
+        assert client.get(f"/api/colab/jobs/{job_id}").status_code == 404
+
+
+def test_colab_cloud_relay_plugin_mounted_in_fleet(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relay_cfg = isolated_env["data"] / "relay_config.json"
+    monkeypatch.setenv("COLAB_RELAY_CONFIG_PATH", str(relay_cfg))
+
+    with TestClient(app) as client:
+        r_cfg = client.post(
+            "/api/colab-relay/auto-configure",
+            json={"drive_root": str(isolated_env["lib"])},
+        )
+        assert r_cfg.status_code == 200
+        assert Path(r_cfg.json()["master_notebook_path"]).is_file()
+
+        r_st = client.get("/api/colab-relay/status")
+        assert r_st.status_code == 200
+        assert r_st.json()["configured"] is True
+        assert r_st.json()["github_repo"] == "wangsiyi7/Colab-Cloud-Relay"
+
+        r_enq = client.post(
+            "/api/colab-relay/jobs/enqueue",
+            json={
+                "kind": "baidu_to_gdrive",
+                "source_paths": ["/Course/TB_Data"],
+                "target_dir": "插件直传",
+            },
+        )
+        assert r_enq.status_code == 200
+        tid = r_enq.json()["ticket"]["job_id"]
+        assert tid.startswith("CR-")
+
+        r_jobs = client.get("/api/colab-relay/jobs")
+        assert r_jobs.status_code == 200
+        assert any(j["job_id"] == tid for j in r_jobs.json()["jobs"])
+
+
+def test_pick_folder_isolated_desktop_and_gdrive_mkdir(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from app.core import win_runtime
+
+    # 1. Isolated desktop guard prevents WinForms FolderBrowserDialog hang
+    def _boom_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("subprocess.run must not be called in isolated desktop")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(win_runtime, "is_interactive_desktop", lambda: False)
+    monkeypatch.setattr(win_runtime, "get_current_desktop_name", lambda: "WinSta0\\exebox-TEST")
+    monkeypatch.setattr(subprocess, "run", _boom_run)
+
+    with pytest.raises(win_runtime.NonInteractiveDesktopError):
+        win_runtime.pick_folder_native(initial_dir=str(isolated_env["lib"]), title="Test Pick")
+
+    from app.api import system as system_api
+
+    monkeypatch.setattr(system_api, "is_interactive_desktop", lambda: False)
+    monkeypatch.setattr(system_api, "get_current_desktop_name", lambda: "WinSta0\\exebox-TEST")
+
+    with TestClient(app) as client:
+        r_pick = client.post(
+            "/api/system/pick-folder",
+            json={"initial_dir": str(isolated_env["lib"]), "title": "选择 Google 云盘接收目标文件夹"},
+        )
+        assert r_pick.status_code == 200
+        p_data = r_pick.json()
+        assert p_data["desktop_isolated"] is True
+        assert p_data["fallback_web_picker"] is True
+        assert p_data["canceled"] is True
+        assert p_data["path"] is None
+
+        # 2. POST /api/bridge/gdrive/mkdir creates directory safely & rejects traversal
+        r_mk = client.post(
+            "/api/bridge/gdrive/mkdir",
+            json={"root": "drive_library", "subpath": "资料库", "name": "Colab新建目录"},
+        )
+        assert r_mk.status_code == 200
+        mk_data = r_mk.json()
+        assert mk_data["created"] is True
+        assert mk_data["relative_path"] == "资料库/Colab新建目录"
+        assert (isolated_env["lib"] / "资料库" / "Colab新建目录").is_dir()
+
+        for bad_payload in (
+            {"root": "drive_library", "subpath": "../outside", "name": "ok"},
+            {"root": "drive_library", "subpath": "", "name": ".."},
+            {"root": "drive_library", "subpath": "", "name": "a/b"},
+        ):
+            r_bad = client.post("/api/bridge/gdrive/mkdir", json=bad_payload)
+            assert r_bad.status_code == 400
+
+        # 3. GET /learn serves standalone interactive learning website cleanly
+        r_learn = client.get("/learn")
+        assert r_learn.status_code == 200
+        for marker in ("#/scale", "#/protocol", "#/assembly", "CapabilityRouter", "CR-5e66fd0e12"):
+            assert marker in r_learn.text
+
+
+def test_security_export_settings_validation_pruning_and_diagnostics(
+    isolated_env: dict[str, Path],
+) -> None:
+    from app.db import execute, prune_old_quota_snapshots
+
+    with TestClient(app) as client:
+        # 1. Settings normalization, clamping, and strict validation
+        r_ok = client.put(
+            "/api/settings",
+            json={
+                "updates": {
+                    "default_language": "zh-Hans",
+                    "colab_daily_limit_gb": "9999",
+                    "openlist_token": "secret_openlist_token_abc",
+                    "official_proxy_url": "http://alice:topsecret@127.0.0.1:7890",
+                }
+            },
+        )
+        assert r_ok.status_code == 200
+        s_map = r_ok.json()["settings"]
+        assert s_map["default_language"] == "zh_Hans"
+        assert s_map["colab_daily_limit_gb"] == "740"
+
+        assert client.put("/api/settings", json={"updates": {"default_language": "xx-invalid"}}).status_code == 400
+        assert client.put("/api/settings", json={"updates": {"poll_interval_min": "not-an-int"}}).status_code == 400
+
+        # 2. Backup JSON redacts tokens & strips proxy password
+        r_exp = client.get("/api/export/json")
+        assert r_exp.status_code == 200
+        exp = r_exp.json()
+        assert "exported_at" in exp
+        assert exp["settings"]["openlist_token"] == "<REDACTED>"
+        assert exp["settings"]["official_proxy_url"] == "http://127.0.0.1:7890"
+        assert "secret_openlist_token_abc" not in r_exp.text
+        assert "topsecret" not in r_exp.text
+
+        # 3. Task creation validates task_type & language
+        assert client.post("/api/tasks", json={"task_type": "evil_op", "payload": {}}).status_code == 400
+        r_task = client.post(
+            "/api/tasks",
+            json={"task_type": "audio", "payload": {"language": "zh-Hans"}},
+        )
+        assert r_task.status_code == 200
+        assert json.loads(r_task.json()["task"]["payload_json"])["language"] == "zh_Hans"
+
+        # 4. Snapshot retention pruning keeps newest N per account
+        async def _seed_and_prune() -> tuple[int, int]:
+            aid = await execute(
+                "INSERT INTO accounts (alias, email, tier, nlm_profile, chrome_profile_dir) VALUES ('prune-1', 'prune1@gmail.com', 'ultra', 'prune-1', 'prof-prune')"
+            )
+            for _ in range(5):
+                await execute(
+                    "INSERT INTO quota_snapshots (account_id, status, five_hour_remaining_pct) VALUES (?, 'ready', 80.0)",
+                    (aid,),
+                )
+            deleted = await prune_old_quota_snapshots(keep_per_account=2)
+            row = await fetch_all("SELECT id FROM quota_snapshots WHERE account_id = ?", (aid,))
+            return deleted, len(row)
+
+        deleted_cnt, remaining_cnt = asyncio.run(_seed_and_prune())
+        assert deleted_cnt >= 3
+        assert remaining_cnt == 2
+
+        # 5. Read-only system diagnostics returns 10-table counts, DB size, and mounted plugin truth
+        r_diag = client.get("/api/system/diagnostics")
+        assert r_diag.status_code == 200
+        diag = r_diag.json()
+        assert diag["db_size_bytes"] > 0
+        assert len(diag["table_counts"]) == 10
+        from app.main import _create_colab_relay_router
+        assert diag["colab_relay_mounted"] is (_create_colab_relay_router is not None)
+
+
+
+
+

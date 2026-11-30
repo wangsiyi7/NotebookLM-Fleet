@@ -48,6 +48,9 @@ STUDIO_TASKS = frozenset(
 LATER_SUPPORTED_TASKS = frozenset(
     {"audio", "video", "slide_deck", "quiz", "flashcards", "infographic", "report", "study_guide"}
 )
+ALLOWED_TASK_TYPES = frozenset(
+    STUDIO_TASKS | OFFICIAL_SUPPORTED_TASKS | {"ingest_drive", "share_notebook", "chat"}
+)
 
 TASK_TO_USAGE_ACTION: dict[str, str] = {
     "audio": "audio_overview",
@@ -622,6 +625,24 @@ async def _run_scheduler_tick_locked(
     accounts = await get_accounts_with_latest_quota(db_path=db_path)
     settings = await get_settings_map(db_path=db_path)
 
+    # Preload max source counts per topic in one batched query (eliminates N+1 lookups).
+    missing_topic_ids = sorted(
+        {
+            int(t["topic_id"])
+            for t in tasks
+            if int(t.get("nb_source_count") or 0) == 0 and t.get("topic_id")
+        }
+    )
+    topic_max_sources: dict[int, int] = {}
+    if missing_topic_ids:
+        placeholders = ",".join("?" for _ in missing_topic_ids)
+        topic_rows = await fetch_all(
+            f"SELECT topic_id, COALESCE(MAX(source_count), 0) AS max_src FROM notebooks WHERE topic_id IN ({placeholders}) GROUP BY topic_id",
+            tuple(missing_topic_ids),
+            db_path=db_path,
+        )
+        topic_max_sources = {int(r["topic_id"]): int(r["max_src"] or 0) for r in topic_rows}
+
     dispatched = 0
     sync_coros: list[Any] = []
     for task in tasks:
@@ -631,12 +652,7 @@ async def _run_scheduler_tick_locked(
 
         source_count = int(task.get("nb_source_count") or 0)
         if source_count == 0 and task.get("topic_id"):
-            row = await fetch_one(
-                "SELECT COALESCE(MAX(source_count), 0) AS max_src FROM notebooks WHERE topic_id = ?",
-                (task["topic_id"],),
-                db_path=db_path,
-            )
-            source_count = int((row or {}).get("max_src") or 0)
+            source_count = topic_max_sources.get(int(task["topic_id"]), 0)
 
         acct, decision, est_cost, wake_iso = select_account_for_task(
             task, accounts, settings, busy_ids, source_count=source_count, now=now_utc

@@ -10,8 +10,8 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..adapters import nlm_py_adapter
-from ..core.scheduler import run_scheduler_tick
-from ..db import execute, fetch_all, fetch_one
+from ..core.scheduler import ALLOWED_TASK_TYPES, run_scheduler_tick
+from ..db import execute, fetch_all, fetch_one, get_db
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
@@ -81,6 +81,18 @@ async def list_tasks(
 
 @router.post("")
 async def create_task(body: TaskCreate) -> dict[str, Any]:
+    if body.task_type not in ALLOWED_TASK_TYPES:
+        raise HTTPException(status_code=400, detail=f"不支持的任务类型: {body.task_type}")
+    payload = dict(body.payload or {})
+    if "language" in payload and payload["language"] is not None:
+        try:
+            norm_lang, _ = nlm_py_adapter.resolve_studio_language_for_kind(
+                body.task_type, str(payload["language"])
+            )
+            payload["language"] = norm_lang
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     tid = await execute(
         """
         INSERT INTO tasks (
@@ -92,7 +104,7 @@ async def create_task(body: TaskCreate) -> dict[str, Any]:
             body.topic_id,
             body.notebook_id,
             body.task_type,
-            json.dumps(body.payload, ensure_ascii=False),
+            json.dumps(payload, ensure_ascii=False),
             body.preferred_account_id,
             body.tier_requirement,
             body.priority,
@@ -107,6 +119,10 @@ async def create_batch_tasks(body: BatchTaskCreate) -> dict[str, Any]:
     if not body.topic_ids or not body.actions:
         raise HTTPException(status_code=400, detail="请至少选择一个主题和一个动作类型")
 
+    invalid_actions = [a for a in body.actions if a not in ALLOWED_TASK_TYPES]
+    if invalid_actions:
+        raise HTTPException(status_code=400, detail=f"不支持的动作类型: {', '.join(invalid_actions)}")
+
     try:
         lang = nlm_py_adapter.normalize_studio_language(body.language)
     except ValueError as exc:
@@ -118,37 +134,39 @@ async def create_batch_tasks(body: BatchTaskCreate) -> dict[str, Any]:
     general_inst = (body.instructions or "").strip() or None
     cinematic_inst = (body.cinematic_instructions or "").strip() or general_inst
 
-    for topic_id in body.topic_ids:
-        for action in body.actions:
-            act_lang, _ = nlm_py_adapter.resolve_studio_language_for_kind(action, lang)
-            payload: dict[str, Any] = {
-                "language": act_lang,
-            }
-            act_inst = cinematic_inst if action == "cinematic_video" else general_inst
-            if act_inst:
-                payload["instructions"] = act_inst
-            if action == "chat":
-                payload["question"] = body.question or act_inst or "请基于全部资料总结核心脉络、关键结论与行动清单。"
-                payload["save_as_note"] = True
+    async with get_db() as conn:
+        for topic_id in body.topic_ids:
+            for action in body.actions:
+                act_lang, _ = nlm_py_adapter.resolve_studio_language_for_kind(action, lang)
+                payload: dict[str, Any] = {
+                    "language": act_lang,
+                }
+                act_inst = cinematic_inst if action == "cinematic_video" else general_inst
+                if act_inst:
+                    payload["instructions"] = act_inst
+                if action == "chat":
+                    payload["question"] = body.question or act_inst or "请基于全部资料总结核心脉络、关键结论与行动清单。"
+                    payload["save_as_note"] = True
 
-            tid = await execute(
-                """
-                INSERT INTO tasks (
-                    batch_id, topic_id, task_type, payload_json,
-                    preferred_account_id, tier_requirement, priority, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
-                """,
-                (
-                    batch_id,
-                    topic_id,
-                    action,
-                    json.dumps(payload, ensure_ascii=False),
-                    body.preferred_account_id,
-                    body.tier_requirement,
-                    body.priority,
-                ),
-            )
-            created_ids.append(tid)
+                cur = await conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        batch_id, topic_id, task_type, payload_json,
+                        preferred_account_id, tier_requirement, priority, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+                    """,
+                    (
+                        batch_id,
+                        topic_id,
+                        action,
+                        json.dumps(payload, ensure_ascii=False),
+                        body.preferred_account_id,
+                        body.tier_requirement,
+                        body.priority,
+                    ),
+                )
+                created_ids.append(int(cur.lastrowid or 0))
+        await conn.commit()
 
     return {"batch_id": batch_id, "created_count": len(created_ids), "task_ids": created_ids}
 

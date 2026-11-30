@@ -173,3 +173,47 @@ CREATE TABLE IF NOT EXISTS cloud_bridge_items (
 
 CREATE INDEX IF NOT EXISTS idx_bridge_items_job_id
     ON cloud_bridge_items(job_id);
+
+-- 10. Standalone Google Colab Ultra Cloud Transfer Jobs
+CREATE TABLE IF NOT EXISTS colab_jobs (
+    job_id              TEXT PRIMARY KEY,
+    title               TEXT NOT NULL DEFAULT '',
+    direction           TEXT NOT NULL CHECK (direction IN ('baidu_to_gdrive', 'gdrive_to_baidu')),
+    status              TEXT NOT NULL DEFAULT 'generated',
+    source_paths_json   TEXT NOT NULL,
+    target_dir          TEXT NOT NULL,
+    preserve_tree       INTEGER NOT NULL DEFAULT 1,
+    skip_existing       INTEGER NOT NULL DEFAULT 1,
+    workers             INTEGER NOT NULL DEFAULT 4,
+    parallel_ranges     INTEGER NOT NULL DEFAULT 4,
+    daily_limit_gb      INTEGER NOT NULL DEFAULT 700,
+    filename            TEXT NOT NULL DEFAULT '',
+    saved_path          TEXT NOT NULL DEFAULT '',
+    drive_relative_path TEXT NOT NULL DEFAULT '',
+    manifest_json       TEXT NOT NULL DEFAULT '{}',
+    completed_files     INTEGER NOT NULL DEFAULT 0,
+    skipped_files       INTEGER NOT NULL DEFAULT 0,
+    failed_files        INTEGER NOT NULL DEFAULT 0,
+    transferred_bytes   INTEGER NOT NULL DEFAULT 0,
+    elapsed_sec         REAL NOT NULL DEFAULT 0,
+    created_at          TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at          TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_colab_jobs_created
+    ON colab_jobs(created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_notebooks_topic_id
+    ON notebooks(topic_id);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_assigned_status
+    ON tasks(status, assigned_account_id);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_topic_id
+    ON tasks(topic_id);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_topic_nb
+    ON artifacts(topic_id, notebook_id);
+
+CREATE INDEX IF NOT EXISTS idx_bridge_jobs_status_created
+    ON cloud_bridge_jobs(status, created_at DESC);

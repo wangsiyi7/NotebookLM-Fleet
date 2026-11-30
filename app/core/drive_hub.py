@@ -30,6 +30,7 @@ def ensure_hub_structure(hub_root: str | Path) -> dict[str, Path]:
         "inbox": root / "01_Inbox",
         "topics": root / "02_Topics",
         "exports": root / "03_Exports",
+        "colab_jobs": root / "04_Colab_Jobs",
     }
     for p in paths.values():
         p.mkdir(parents=True, exist_ok=True)

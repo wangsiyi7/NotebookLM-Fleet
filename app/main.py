@@ -7,22 +7,30 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from .adapters import official_api
+from .adapters import nlm_py_adapter, official_api
 from .adapters.baidupan_adapter import auth_manager as baidu_auth_manager
 from .api.accounts import router as accounts_router
 from .api.cloud_bridge import router as cloud_bridge_router
+from .api.colab import router as colab_router
 from .api.drive import router as drive_router
 from .api.inventory import router as inventory_router
 from .api.official import router as official_router
 from .api.system import router as system_router
 from .api.tasks import router as tasks_router
 from .api.workspace import router as workspace_router
+
+try:
+    from colab_cloud_relay import create_colab_relay_router as _create_colab_relay_router
+except ImportError:  # pragma: no cover - optional external plugin package
+    _create_colab_relay_router = None
 from .config import get_settings
 from .core.cloud_bridge import cloud_bridge_engine
 from .core.drive_hub import ensure_hub_structure
@@ -96,7 +104,10 @@ app.include_router(drive_router)
 app.include_router(workspace_router)
 app.include_router(official_router)
 app.include_router(cloud_bridge_router)
+app.include_router(colab_router)
 app.include_router(system_router)
+if _create_colab_relay_router is not None:
+    app.include_router(_create_colab_relay_router(prefix="/api/colab-relay"))
 
 
 @app.get("/")
@@ -111,6 +122,14 @@ async def serve_dashboard() -> FileResponse:
 async def serve_notebook_subpage(notebook_id: int) -> FileResponse:
     return FileResponse(
         get_resource_path("web/notebook.html"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+@app.get("/learn")
+async def serve_learn_lab() -> FileResponse:
+    return FileResponse(
+        get_resource_path("web/learn.html"),
         headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
     )
 
@@ -158,6 +177,8 @@ async def get_dashboard() -> dict[str, Any]:
         "SELECT COUNT(*) AS cnt FROM cloud_bridge_jobs WHERE status IN ('queued', 'scanning', 'running')"
     )
     bridge_active = int(active_bridge_rows[0]["cnt"] or 0) if active_bridge_rows else 0
+    colab_rows = await fetch_all("SELECT COUNT(*) AS cnt FROM colab_jobs")
+    colab_jobs_count = int(colab_rows[0]["cnt"] or 0) if colab_rows else 0
     baidu_state = baidu_auth_manager.status_summary()
 
     return {
@@ -177,6 +198,7 @@ async def get_dashboard() -> dict[str, Any]:
             "notebooks_scanned": notebooks_scanned,
             "remote_artifacts_total": remote_artifacts_total,
             "bridge_active_jobs": bridge_active,
+            "colab_jobs_count": colab_jobs_count,
         },
         "bridge": {
             "baidu_authenticated": bool(baidu_state.get("authenticated")),
@@ -200,9 +222,82 @@ async def read_settings() -> dict[str, Any]:
     }
 
 
+_SETTINGS_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "poll_interval_min": (2, 1440),
+    "colab_daily_limit_gb": (50, 740),
+    "safety_buffer_pct": (0, 80),
+    "task_delay_min_sec": (0, 300),
+    "task_delay_max_sec": (0, 300),
+    "colab_default_workers": (1, 8),
+    "colab_default_parallel_ranges": (1, 8),
+}
+
+
+def _sanitize_settings_updates(updates: dict[str, Any]) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for raw_k, raw_v in updates.items():
+        k = str(raw_k).strip()
+        if not k:
+            continue
+        if k == "default_language":
+            try:
+                clean[k] = nlm_py_adapter.normalize_studio_language(
+                    str(raw_v) if raw_v is not None else None
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            continue
+        if k in _SETTINGS_INT_BOUNDS:
+            lo, hi = _SETTINGS_INT_BOUNDS[k]
+            try:
+                num = int(str(raw_v).strip())
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"设置项 {k} 需要整数参数") from exc
+            clean[k] = str(max(lo, min(hi, num)))
+            continue
+        clean[k] = "" if raw_v is None else str(raw_v)
+
+    if "task_delay_min_sec" in clean and "task_delay_max_sec" in clean:
+        if int(clean["task_delay_max_sec"]) < int(clean["task_delay_min_sec"]):
+            clean["task_delay_max_sec"] = clean["task_delay_min_sec"]
+    return clean
+
+
+def _strip_proxy_credentials(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return raw
+    try:
+        parts = urlsplit(raw)
+        if parts.username is None and parts.password is None:
+            return raw
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except ValueError:
+        return "<REDACTED>"
+
+
+def _redact_settings_for_export(settings: dict[str, str]) -> dict[str, str]:
+    redacted: dict[str, str] = {}
+    for k, v in settings.items():
+        kl = k.lower()
+        val = str(v or "")
+        if any(s in kl for s in ("token", "secret", "cookie", "password")) and val:
+            redacted[k] = "<REDACTED>"
+        elif "proxy_url" in kl and val:
+            redacted[k] = _strip_proxy_credentials(val)
+        else:
+            redacted[k] = val
+    return redacted
+
+
 @app.put("/api/settings")
 async def update_settings(body: SettingsUpdate) -> dict[str, Any]:
-    updated = await set_settings_map(body.updates)
+    sanitized = _sanitize_settings_updates(body.updates)
+    updated = await set_settings_map(sanitized)
     return {
         "settings": updated,
         "client_secret_present": official_api.has_client_secret(),
@@ -217,9 +312,10 @@ async def export_backup_json() -> JSONResponse:
     topics = await fetch_all("SELECT * FROM topics ORDER BY id")
     tasks = await fetch_all("SELECT * FROM tasks ORDER BY id DESC LIMIT 500")
     artifacts = await fetch_all("SELECT * FROM artifacts ORDER BY id DESC LIMIT 500")
-    settings = await get_settings_map()
+    settings = _redact_settings_for_export(await get_settings_map())
     return JSONResponse(
         content={
+            "exported_at": datetime.now().isoformat(timespec="seconds"),
             "accounts": accounts,
             "topics": topics,
             "tasks": tasks,

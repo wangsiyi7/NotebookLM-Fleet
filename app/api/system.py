@@ -12,9 +12,10 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..adapters import browser_takeover
-from ..config import get_data_dir
+from ..config import get_data_dir, get_db_path
 from ..core.drive_hub import ensure_hub_structure
 from ..core.win_runtime import (
+    NonInteractiveDesktopError,
     detect_google_drive_mounts,
     get_current_desktop_name,
     is_frozen,
@@ -22,7 +23,7 @@ from ..core.win_runtime import (
     pick_folder_native,
     reveal_in_explorer,
 )
-from ..db import get_settings_map, set_settings_map
+from ..db import fetch_one, get_settings_map, set_settings_map
 from .workspace import get_allowed_roots, is_sensitive_path
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -104,15 +105,36 @@ async def auto_detect_gdrive(body: AutoDetectGDriveRequest | None = None) -> dic
     }
 
 
+def _isolated_pick_folder_response() -> dict[str, Any]:
+    desktop_name = get_current_desktop_name()
+    return {
+        "path": None,
+        "canceled": True,
+        "desktop_isolated": True,
+        "desktop_name": desktop_name,
+        "fallback_web_picker": True,
+        "message": f"当前服务运行在隔离桌面 ({desktop_name})，已自动切换至网页端文件夹选择器。",
+    }
+
+
 @router.post("/pick-folder")
 async def pick_folder(request: Request, body: PickFolderRequest | None = None) -> dict[str, Any]:
     req = body or PickFolderRequest()
     ctrl = getattr(request.app.state, "desktop_controller", None)
+    if ctrl is None and sys.platform == "win32" and not is_interactive_desktop():
+        return _isolated_pick_folder_response()
     try:
         selected = await asyncio.to_thread(pick_folder_native, req.initial_dir, req.title, ctrl)
+    except NonInteractiveDesktopError:
+        return _isolated_pick_folder_response()
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"打开目录选择器失败: {exc}") from exc
-    return {"path": selected, "canceled": selected is None}
+    return {
+        "path": selected,
+        "canceled": selected is None,
+        "desktop_isolated": False,
+        "fallback_web_picker": False,
+    }
 
 
 async def _is_allowed_reveal_path(target: Path) -> bool:
@@ -177,3 +199,77 @@ async def open_native_window(request: Request, body: OpenWindowRequest) -> dict[
             pass
 
     return {"opened_native": False, "path": safe_path}
+
+
+_DIAGNOSTIC_TABLES = (
+    "accounts",
+    "quota_snapshots",
+    "topics",
+    "notebooks",
+    "tasks",
+    "artifacts",
+    "app_settings",
+    "cloud_bridge_jobs",
+    "cloud_bridge_items",
+    "colab_jobs",
+)
+
+
+def _collect_route_paths(routes: Any) -> set[str]:
+    paths: set[str] = set()
+    for r in routes or ():
+        p = getattr(r, "path", None)
+        if isinstance(p, str):
+            paths.add(p)
+        orig = getattr(r, "original_router", None)
+        if orig is not None:
+            paths.update(_collect_route_paths(getattr(orig, "routes", None)))
+        sub_routes = getattr(r, "routes", None)
+        if sub_routes is not None and sub_routes is not routes:
+            paths.update(_collect_route_paths(sub_routes))
+    return paths
+
+
+@router.get("/diagnostics")
+async def get_system_diagnostics(request: Request) -> dict[str, Any]:
+    """Return read-only SQLite size, per-table row counts, backup freshness, and plugin status."""
+    db_path = get_db_path()
+    wal_path = Path(f"{db_path}-wal")
+    db_size = db_path.stat().st_size if db_path.exists() else 0
+    wal_size = wal_path.stat().st_size if wal_path.exists() else 0
+
+    table_counts: dict[str, int] = {}
+    for tbl in _DIAGNOSTIC_TABLES:
+        try:
+            row = await fetch_one(f"SELECT COUNT(*) AS cnt FROM {tbl}")  # noqa: S608
+            table_counts[tbl] = int((row or {}).get("cnt") or 0)
+        except Exception:  # noqa: BLE001
+            table_counts[tbl] = -1
+
+    settings = await get_settings_map()
+    hub_root = (settings.get("drive_hub_root") or "").strip()
+    backups_count = 0
+    latest_backup: str | None = None
+    if hub_root:
+        try:
+            bdir = Path(hub_root) / "00_System" / "backups"
+            if bdir.is_dir():
+                files = sorted(bdir.glob("fleet_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+                backups_count = len(files)
+                latest_backup = str(files[0]) if files else None
+        except OSError:
+            pass
+
+    all_paths = _collect_route_paths(request.app.routes)
+    colab_relay_mounted = "/api/colab-relay/status" in all_paths
+    return {
+        "db_path": str(db_path),
+        "db_size_bytes": db_size,
+        "wal_size_bytes": wal_size,
+        "table_counts": table_counts,
+        "backups_count": backups_count,
+        "latest_backup": latest_backup,
+        "interactive_desktop": is_interactive_desktop(),
+        "desktop_name": get_current_desktop_name(),
+        "colab_relay_mounted": colab_relay_mounted,
+    }

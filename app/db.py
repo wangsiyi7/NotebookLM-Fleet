@@ -43,6 +43,15 @@ def default_settings_map(settings: Settings | None = None) -> dict[str, str]:
         "default_language": "zh_Hans",
         "baidupan_default_gdrive_subdir": "百度网盘同步",
         "baidupan_default_upload_dir": "/NotebookLM_同步",
+        "baidupan_direct_connect": "true",
+        "colab_default_workers": "4",
+        "colab_default_parallel_ranges": "4",
+        "colab_daily_limit_gb": "700",
+        "colab_secret_configured": "false",
+        "openlist_base_url": "",
+        "openlist_token": "",
+        "openlist_baidu_mount": "/baidu",
+        "openlist_gdrive_mount": "/gdrive",
         "supabase_enabled": "false",
         "supabase_url": "",
         "last_backup_at": "",
@@ -58,6 +67,8 @@ async def get_db(db_path: Path | None = None) -> AsyncIterator[aiosqlite.Connect
     try:
         await conn.execute("PRAGMA foreign_keys = ON;")
         await conn.execute("PRAGMA busy_timeout = 30000;")
+        await conn.execute("PRAGMA synchronous = NORMAL;")
+        await conn.execute("PRAGMA temp_store = MEMORY;")
         yield conn
     finally:
         await conn.close()
@@ -235,3 +246,30 @@ async def get_account_by_id_or_alias(
 async def next_cdp_port(*, db_path: Path | None = None) -> int:
     row = await fetch_one("SELECT COALESCE(MAX(cdp_port), 9221) AS max_port FROM accounts", db_path=db_path)
     return max(9222, int((row or {}).get("max_port") or 9221) + 1)
+
+
+async def prune_old_quota_snapshots(
+    keep_per_account: int = 200, *, db_path: Path | None = None
+) -> int:
+    """Retain only the newest `keep_per_account` quota snapshots per account."""
+    keep_n = max(1, int(keep_per_account))
+    async with get_db(db_path) as conn:
+        cur = await conn.execute(
+            """
+            DELETE FROM quota_snapshots
+             WHERE id IN (
+                SELECT id FROM (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY account_id
+                               ORDER BY id DESC
+                           ) AS rn
+                      FROM quota_snapshots
+                )
+                 WHERE rn > ?
+             )
+            """,
+            (keep_n,),
+        )
+        await conn.commit()
+        return max(0, int(cur.rowcount or 0))

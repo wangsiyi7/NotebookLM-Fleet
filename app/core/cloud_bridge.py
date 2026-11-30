@@ -27,6 +27,25 @@ from .drive_hub import list_directory, resolve_safe_subpath
 from .win_runtime import detect_google_drive_mounts, sanitize_windows_filename
 
 
+def _win_long_path(p: Path) -> str:
+    """Apply Windows `\\\\?\\` extended path prefix when absolute path approaches MAX_PATH (260)."""
+    resolved = str(p.resolve())
+    if os.name == "nt" and len(resolved) >= 240 and not resolved.startswith("\\\\?\\"):
+        if resolved.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + resolved.lstrip("\\")
+        return "\\\\?\\" + resolved
+    return resolved
+
+
+def _safe_mkdir(p: Path) -> None:
+    os.makedirs(_win_long_path(p), exist_ok=True)
+
+
+def _safe_move(src: Path, dst: Path) -> None:
+    _safe_mkdir(dst.parent)
+    shutil.move(_win_long_path(src), _win_long_path(dst))
+
+
 async def _allowed_local_bases() -> list[Path]:
     roots = await get_allowed_roots()
     bases: list[Path] = []
@@ -83,6 +102,56 @@ async def list_gdrive_bridge_dir(root_kind: str = "drive_library", subpath: str 
     listing["root_kind"] = root_kind
     listing["mounts"] = mounts
     return listing
+
+
+async def create_gdrive_bridge_dir(
+    root_kind: str = "drive_library",
+    subpath: str = "",
+    name: str = "",
+) -> dict[str, Any]:
+    """Safely create a subfolder under configured Google Drive library or NLM_Hub root."""
+    settings = await get_settings_map()
+    root_key = "drive_hub_root" if root_kind == "drive_hub" else "drive_library_root"
+    base_str = (settings.get(root_key) or "").strip()
+    if not base_str:
+        raise ValueError("尚未配置 Google 云盘根目录")
+
+    base_path = Path(base_str).resolve()
+    raw_name = (name or "").strip()
+    if not raw_name or raw_name in (".", "..") or "/" in raw_name or "\\" in raw_name:
+        raise ValueError("文件夹名称不能为空且不能包含路径分隔符或 ..")
+
+    sub_parts: list[str] = []
+    for seg in re.split(r"[/\\]+", (subpath or "").strip()):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            raise ValueError("禁止跨目录路径")
+        sub_parts.append(seg)
+
+    safe_name = sanitize_windows_filename(raw_name)
+    if safe_name in (".", "..", "_"):
+        # Avoid silent collapse if the original string consisted solely of stripped/invalid chars
+        if not any(ch.isalnum() for ch in raw_name):
+            raise ValueError("文件夹名称无效")
+
+    parent_dir = (base_path.joinpath(*sub_parts) if sub_parts else base_path).resolve()
+    if parent_dir != base_path and not parent_dir.is_relative_to(base_path):
+        raise ValueError("禁止跨目录越界创建 Google 云盘目录")
+
+    target = (parent_dir / safe_name).resolve()
+    if target != base_path and not target.is_relative_to(base_path):
+        raise ValueError("禁止跨目录越界创建 Google 云盘目录")
+
+    await asyncio.to_thread(_safe_mkdir, target)
+    relative_path = target.relative_to(base_path).as_posix()
+    return {
+        "created": True,
+        "root_kind": root_kind,
+        "name": safe_name,
+        "path": str(target),
+        "relative_path": relative_path,
+    }
 
 
 class CloudBridgeEngine:
@@ -482,9 +551,13 @@ class CloudBridgeEngine:
     async def _run_baidu_to_gdrive_job(self, job_id: str, *, db_path: Path | None = None) -> None:
         stage_root = get_data_dir() / "bridge_tmp" / job_id
         try:
+            settings = await get_settings_map(db_path=db_path)
+            if hasattr(self.client, "direct_connect"):
+                self.client.direct_connect = (settings.get("baidupan_direct_connect") or "true") == "true"
+
             job = await self.get_job(job_id, include_items=False, db_path=db_path)
             target_dir = Path(job["target_dir"])
-            await asyncio.to_thread(target_dir.mkdir, parents=True, exist_ok=True)
+            await asyncio.to_thread(_safe_mkdir, target_dir)
             preserve_tree = bool(job["preserve_tree"])
             skip_existing = bool(job["skip_existing"])
             delete_after_sync = bool(job["delete_after_sync"])
@@ -495,8 +568,114 @@ class CloudBridgeEngine:
                 (job_id,),
                 db_path=db_path,
             )
-            item_records: list[tuple[int, PanFileItem, Path]] = []
+            synced_remote: list[str] = []
+            work_queue: asyncio.Queue[tuple[int, PanFileItem, Path] | None] = asyncio.Queue(maxsize=64)
+            num_workers = 3
+
+            async def _transfer_one(item_id: int, f: PanFileItem, local_dest: Path) -> None:
+                if self._cancel_flags.get(job_id):
+                    raise asyncio.CancelledError()
+
+                if skip_existing and local_dest.exists() and local_dest.is_file():
+                    try:
+                        if f.size == 0 or local_dest.stat().st_size == f.size:
+                            await execute(
+                                "UPDATE cloud_bridge_items SET status = 'skipped', transferred_bytes = ?, updated_at = ? WHERE id = ?",
+                                (f.size, time.time(), item_id),
+                                db_path=db_path,
+                            )
+                            await self._refresh_counters(job_id, db_path=db_path)
+                            return
+                    except OSError:
+                        pass
+
+                await execute(
+                    "UPDATE cloud_bridge_items SET status = 'transferring', updated_at = ? WHERE id = ?",
+                    (time.time(), item_id),
+                    db_path=db_path,
+                )
+                stage_file = stage_root / f"{item_id}_{sanitize_windows_filename(f.server_filename)}"
+                _safe_mkdir(stage_file.parent)
+
+                async def _on_prog(done_bytes: int, _total: int) -> None:
+                    await execute(
+                        "UPDATE cloud_bridge_items SET transferred_bytes = ?, updated_at = ? WHERE id = ?",
+                        (done_bytes, time.time(), item_id),
+                        db_path=db_path,
+                    )
+                    await self._refresh_counters(job_id, db_path=db_path)
+
+                try:
+                    await self.client.download_file(
+                        f.path,
+                        stage_file,
+                        fs_id=f.fs_id,
+                        expected_size=f.size,
+                        progress_cb=_on_prog,
+                        cancel_check=lambda: bool(self._cancel_flags.get(job_id)),
+                    )
+                    await asyncio.to_thread(_safe_move, stage_file, local_dest)
+                    synced_remote.append(f.path)
+
+                    final_size = f.size or local_dest.stat().st_size
+                    await execute(
+                        "UPDATE cloud_bridge_items SET status = 'completed', transferred_bytes = ?, error_message = '', updated_at = ? WHERE id = ?",
+                        (final_size, time.time(), item_id),
+                        db_path=db_path,
+                    )
+                    if auto_topic_id is not None:
+                        await execute(
+                            """
+                            INSERT INTO tasks (topic_id, task_type, payload_json, priority, status)
+                            VALUES (?, 'ingest_file', ?, 40, 'pending')
+                            """,
+                            (
+                                int(auto_topic_id),
+                                json.dumps(
+                                    {
+                                        "file_path": str(local_dest),
+                                        "title": local_dest.name,
+                                        "bridge_job_id": job_id,
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            ),
+                            db_path=db_path,
+                        )
+                except asyncio.CancelledError:
+                    await execute(
+                        "UPDATE cloud_bridge_items SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                        (time.time(), item_id),
+                        db_path=db_path,
+                    )
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    await execute(
+                        "UPDATE cloud_bridge_items SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
+                        (str(exc)[:500], time.time(), item_id),
+                        db_path=db_path,
+                    )
+                finally:
+                    await self._refresh_counters(job_id, db_path=db_path)
+
+            async def _worker() -> None:
+                while True:
+                    entry = await work_queue.get()
+                    try:
+                        if entry is None:
+                            return
+                        iid, f_obj, dest_p = entry
+                        await _transfer_one(iid, f_obj, dest_p)
+                    finally:
+                        work_queue.task_done()
+
             if preseeded:
+                await execute(
+                    "UPDATE cloud_bridge_jobs SET status = 'running', updated_at = ? WHERE job_id = ?",
+                    (time.time(), job_id),
+                    db_path=db_path,
+                )
+                await self._refresh_counters(job_id, db_path=db_path)
                 for row in preseeded:
                     src_p = str(row["source_path"])
                     f_item = PanFileItem(
@@ -507,7 +686,10 @@ class CloudBridgeEngine:
                         isdir=False,
                         md5=str(row.get("remote_md5") or ""),
                     )
-                    item_records.append((int(row["id"]), f_item, Path(str(row["target_path"]))))
+                    await work_queue.put((int(row["id"]), f_item, Path(str(row["target_path"]))))
+                for _ in range(num_workers):
+                    await work_queue.put(None)
+                await asyncio.gather(*(_worker() for _ in range(num_workers)))
             else:
                 await execute(
                     "UPDATE cloud_bridge_jobs SET status = 'scanning', updated_at = ? WHERE job_id = ?",
@@ -515,21 +697,15 @@ class CloudBridgeEngine:
                     db_path=db_path,
                 )
 
-                expanded: list[tuple[PanFileItem, Path]] = []
                 seen_remote: set[str] = set()
-                for src in job["source_paths"]:
-                    if self._cancel_flags.get(job_id):
-                        raise asyncio.CancelledError()
-                    files = await self.client.walk_files(src)
-                    for f in files:
-                        if f.path in seen_remote:
-                            continue
-                        seen_remote.add(f.path)
-                        local_dest = self._compute_local_dest(src, f, target_dir, preserve_tree)
-                        expanded.append((f, local_dest))
+                discovered_any = False
 
-                now = time.time()
-                for f, local_dest in expanded:
+                async def _enqueue_file(src_root: str, f: PanFileItem) -> None:
+                    nonlocal discovered_any
+                    if f.path in seen_remote:
+                        return
+                    seen_remote.add(f.path)
+                    local_dest = self._compute_local_dest(src_root, f, target_dir, preserve_tree)
                     item_id = await execute(
                         """
                         INSERT INTO cloud_bridge_items (
@@ -537,110 +713,60 @@ class CloudBridgeEngine:
                             status, transferred_bytes, updated_at
                         ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?)
                         """,
-                        (job_id, f.path, str(local_dest), f.fs_id, f.size, f.md5, now),
+                        (job_id, f.path, str(local_dest), f.fs_id, f.size, f.md5, time.time()),
                         db_path=db_path,
                     )
-                    item_records.append((item_id, f, local_dest))
+                    if not discovered_any:
+                        discovered_any = True
+                        await execute(
+                            "UPDATE cloud_bridge_jobs SET status = 'running', updated_at = ? WHERE job_id = ?",
+                            (time.time(), job_id),
+                            db_path=db_path,
+                        )
+                    await self._refresh_counters(job_id, db_path=db_path)
+                    await work_queue.put((item_id, f, local_dest))
 
-            await execute(
-                "UPDATE cloud_bridge_jobs SET status = 'running', updated_at = ? WHERE job_id = ?",
-                (time.time(), job_id),
-                db_path=db_path,
-            )
-            await self._refresh_counters(job_id, db_path=db_path)
-
-            sem = asyncio.Semaphore(2)
-            synced_remote: list[str] = []
-
-            async def _transfer_one(item_id: int, f: PanFileItem, local_dest: Path) -> None:
-                async with sem:
-                    if self._cancel_flags.get(job_id):
-                        raise asyncio.CancelledError()
-
-                    if skip_existing and local_dest.exists() and local_dest.is_file():
-                        try:
-                            if f.size == 0 or local_dest.stat().st_size == f.size:
-                                await execute(
-                                    "UPDATE cloud_bridge_items SET status = 'skipped', transferred_bytes = ?, updated_at = ? WHERE id = ?",
-                                    (f.size, time.time(), item_id),
-                                    db_path=db_path,
-                                )
-                                await self._refresh_counters(job_id, db_path=db_path)
-                                return
-                        except OSError:
-                            pass
-
+                async def _record_scan_error(sub_dir: str, exc: Exception) -> None:
                     await execute(
-                        "UPDATE cloud_bridge_items SET status = 'transferring', updated_at = ? WHERE id = ?",
-                        (time.time(), item_id),
+                        """
+                        INSERT INTO cloud_bridge_items (
+                            job_id, source_path, target_path, fs_id, file_size, remote_md5,
+                            status, transferred_bytes, error_message, updated_at
+                        ) VALUES (?, ?, ?, 0, 0, '', 'failed', 0, ?, ?)
+                        """,
+                        (job_id, sub_dir, str(target_dir), f"目录扫描失败: {str(exc)[:420]}", time.time()),
                         db_path=db_path,
                     )
-                    stage_file = stage_root / f"{item_id}_{sanitize_windows_filename(f.server_filename)}"
-                    stage_file.parent.mkdir(parents=True, exist_ok=True)
+                    await self._refresh_counters(job_id, db_path=db_path)
 
-                    async def _on_prog(done_bytes: int, _total: int) -> None:
-                        await execute(
-                            "UPDATE cloud_bridge_items SET transferred_bytes = ?, updated_at = ? WHERE id = ?",
-                            (done_bytes, time.time(), item_id),
-                            db_path=db_path,
-                        )
-                        await self._refresh_counters(job_id, db_path=db_path)
-
+                async def _producer() -> None:
                     try:
-                        await self.client.download_file(
-                            f.path,
-                            stage_file,
-                            fs_id=f.fs_id,
-                            expected_size=f.size,
-                            progress_cb=_on_prog,
-                            cancel_check=lambda: bool(self._cancel_flags.get(job_id)),
-                        )
-                        await asyncio.to_thread(local_dest.parent.mkdir, parents=True, exist_ok=True)
-                        await asyncio.to_thread(shutil.move, str(stage_file), str(local_dest))
-                        synced_remote.append(f.path)
-
-                        final_size = f.size or local_dest.stat().st_size
-                        await execute(
-                            "UPDATE cloud_bridge_items SET status = 'completed', transferred_bytes = ?, error_message = '', updated_at = ? WHERE id = ?",
-                            (final_size, time.time(), item_id),
-                            db_path=db_path,
-                        )
-                        if auto_topic_id is not None:
-                            await execute(
-                                """
-                                INSERT INTO tasks (topic_id, task_type, payload_json, priority, status)
-                                VALUES (?, 'ingest_file', ?, 40, 'pending')
-                                """,
-                                (
-                                    int(auto_topic_id),
-                                    json.dumps(
-                                        {
-                                            "file_path": str(local_dest),
-                                            "title": local_dest.name,
-                                            "bridge_job_id": job_id,
-                                        },
-                                        ensure_ascii=False,
-                                    ),
-                                ),
-                                db_path=db_path,
-                            )
-                    except asyncio.CancelledError:
-                        await execute(
-                            "UPDATE cloud_bridge_items SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                            (time.time(), item_id),
-                            db_path=db_path,
-                        )
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        await execute(
-                            "UPDATE cloud_bridge_items SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
-                            (str(exc)[:500], time.time(), item_id),
-                            db_path=db_path,
-                        )
+                        for src in job["source_paths"]:
+                            if self._cancel_flags.get(job_id):
+                                raise asyncio.CancelledError()
+                            if hasattr(self.client, "iter_walk_files"):
+                                async for f in self.client.iter_walk_files(
+                                    src,
+                                    on_dir_error=_record_scan_error,
+                                ):
+                                    await _enqueue_file(src, f)
+                            else:
+                                files = await self.client.walk_files(src)
+                                for f in files:
+                                    await _enqueue_file(src, f)
                     finally:
-                        await self._refresh_counters(job_id, db_path=db_path)
+                        for _ in range(num_workers):
+                            await work_queue.put(None)
 
-            await asyncio.gather(*(_transfer_one(iid, f, dest) for iid, f, dest in item_records))
+                worker_tasks = [asyncio.create_task(_worker()) for _ in range(num_workers)]
+                try:
+                    await _producer()
+                    await asyncio.gather(*worker_tasks)
+                except BaseException:
+                    for wt in worker_tasks:
+                        wt.cancel()
+                    await asyncio.gather(*worker_tasks, return_exceptions=True)
+                    raise
 
             if delete_after_sync and synced_remote:
                 try:
@@ -694,6 +820,10 @@ class CloudBridgeEngine:
 
     async def _run_gdrive_to_baidu_job(self, job_id: str, *, db_path: Path | None = None) -> None:
         try:
+            settings = await get_settings_map(db_path=db_path)
+            if hasattr(self.client, "direct_connect"):
+                self.client.direct_connect = (settings.get("baidupan_direct_connect") or "true") == "true"
+
             job = await self.get_job(job_id, include_items=False, db_path=db_path)
             target_remote_dir = normalize_pan_path(job["target_dir"])
             preserve_tree = bool(job["preserve_tree"])

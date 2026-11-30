@@ -25,6 +25,10 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 _STDIO_LOG_HANDLE: Any = None
 
 
+class NonInteractiveDesktopError(RuntimeError):
+    """Raised when attempting to show a native OS modal dialog inside an isolated desktop."""
+
+
 def is_frozen() -> bool:
     """Return True when running inside a PyInstaller frozen bundle."""
     return bool(getattr(sys, "frozen", False))
@@ -205,6 +209,11 @@ def pick_folder_native(
     if sys.platform != "win32":
         return None
 
+    if not is_interactive_desktop():
+        raise NonInteractiveDesktopError(
+            f"当前后台服务运行在隔离桌面 ({get_current_desktop_name()})，无法显示系统原生目录弹窗。"
+        )
+
     env = os.environ.copy()
     env["_NLM_PICK_TITLE"] = str(title or "选择文件夹")
     env["_NLM_PICK_INIT"] = str(initial_dir or "")
@@ -223,16 +232,19 @@ def pick_folder_native(
         "  Write-Output $dlg.SelectedPath"
         "}"
     )
-    proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", ps_script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=120,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=120,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("系统原生文件夹选择器等待超时，请改用网页端文件夹选择器。") from exc
     selected = (proc.stdout or "").strip()
     return selected or None
 
