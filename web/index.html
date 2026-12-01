@@ -437,9 +437,11 @@ th{background:var(--s-bg-surface);color:var(--muted)}
 
     <!-- 1. Dashboard -->
     <section class="panel show" id="panelDash">
-      <div class="toolbar">
-        <span class="hint">每个账号独立隔离 Chrome 与 notebooklm-py 会话；登录一次自动保活。也可直接点击「官方 API 授权」启用 Google 官方个人测试通道。</span>
+      <div class="toolbar" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span class="hint">每个账号独立隔离 Chrome/Edge 与 notebooklm-py 会话；支持主动温态续期与本机 MV3 伴生扩展无感保活。</span>
+        <button class="btn sm" type="button" onclick="openKeepaliveGuideModal()">MV3 浏览器自动保活配对</button>
       </div>
+      <div id="dashKeepaliveBanner" style="display:none;margin-bottom:10px"></div>
       <div class="acct-grid" id="acctCards"></div>
     </section>
 
@@ -1206,6 +1208,7 @@ th{background:var(--s-bg-surface);color:var(--muted)}
           </label>
           <label>5h 额度安全余量 (%)<input type="number" id="stSafetyBuf" min="0" max="50"></label>
           <label>轮询额度间隔 (分钟)<input type="number" id="stPollMin" min="2" max="120"></label>
+          <label>主动温态续期间隔 (小时)<input type="number" id="stProactiveRefreshH" min="1" max="24"></label>
           <label>同号任务最小延迟 (秒)<input type="number" id="stDelayMin" min="2" max="120"></label>
           <label>同号任务最大延迟 (秒)<input type="number" id="stDelayMax" min="2" max="300"></label>
           <label>默认生成语言
@@ -1742,17 +1745,23 @@ async function confirmBasketToTopic(){
 /* ================= Core Data Refresh ================= */
 async function refreshAll(){
   try{
-    const [dash, accts, topics, tasks] = await Promise.all([
-      api("/api/dashboard"), api("/api/accounts"), api("/api/topics"), api("/api/tasks?limit=120")
+    const [dash, accts, topics, tasks, diag] = await Promise.all([
+      api("/api/dashboard"),
+      api("/api/accounts"),
+      api("/api/topics"),
+      api("/api/tasks?limit=120"),
+      api("/api/system/diagnostics").catch(() => null)
     ]);
     STATE.dashboard = dash;
     STATE.accounts = accts.accounts || [];
     STATE.topics = topics.topics || [];
     STATE.tasks = tasks.tasks || [];
     STATE.settings = dash.settings || {};
+    STATE.diagnostics = diag;
     $("#connBadge").textContent = "● 已连接本地服务";
     $("#connBadge").className = "save ok";
     renderDashboard();
+    renderKeepaliveBanner();
     renderTopics();
     renderTasks();
     renderLedgerAndSettings();
@@ -1761,6 +1770,79 @@ async function refreshAll(){
     $("#connBadge").textContent = "● 连接异常";
     $("#connBadge").className = "save warn";
     toast("刷新失败: " + e.message, true);
+  }
+}
+
+function renderKeepaliveBanner(){
+  const box = $("#dashKeepaliveBanner");
+  if(!box) return;
+  const diag = STATE.diagnostics;
+  if(!diag){ box.style.display = "none"; return; }
+  const ka = diag.session_keepalive || {};
+  const expList = Array.isArray(diag.expiring_soon_accounts) ? diag.expiring_soon_accounts : [];
+  const desktopLabel = diag.interactive_desktop
+    ? `原生交互桌面 (${esc(diag.desktop_name || "Default")})`
+    : `隔离桌面 (${esc(diag.desktop_name || "isolated")})`;
+  const expHtml = expList.length
+    ? `<div style="margin-top:6px;padding:7px 10px;border-radius:8px;background:color-mix(in oklch, var(--amber) 14%, transparent);border:1px solid color-mix(in oklch, var(--amber) 38%, transparent);font-size:12px">
+        <b>30 天到期预警：</b>${expList.map(a => `<span class="pill p-amber" style="margin-right:6px">${esc(a.alias)} · ${esc(a.expire_date)} (剩 ${a.days_left} 天)</span>`).join("")}
+      </div>`
+    : "";
+  const ch2Warn = Number(ka.ch2_expired_count || 0) > 0
+    ? `<span class="pill p-red">Ch2 已过期 ${ka.ch2_expired_count} 个（建议配对 MV3 扩展或 CMD 登录刷新）</span>`
+    : `<span class="pill p-green">Ch2 会话正常 (${ka.ch2_ok_count || 0})</span>`;
+  box.style.display = "block";
+  box.innerHTML = `<div class="card-box" style="padding:10px 14px;margin-bottom:0">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12.5px">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+        <span class="pill ${diag.interactive_desktop ? "p-green" : "p-amber"}">${desktopLabel}</span>
+        <span class="pill p-blue">Ch1 官方 OAuth: ${ka.ch1_ok_count || 0}</span>
+        ${ch2Warn}
+        <span class="pill">主动续期: 每 ${ka.proactive_refresh_hours || 4}h</span>
+        <span class="pill ${ka.heartbeat_token_configured ? "p-green" : ""}">MV3 扩展: ${ka.heartbeat_token_configured ? "已生成配对 Token" : "未配对"}</span>
+      </div>
+      <span class="hint">备份 ${diag.backups_count || 0} 份 · DB ${(Number(diag.db_size_bytes || 0)/1024/1024).toFixed(2)} MB</span>
+    </div>
+    ${expHtml}
+  </div>`;
+}
+
+async function openKeepaliveGuideModal(){
+  try{
+    const cfg = await api("/api/accounts/heartbeat-config");
+    const token = cfg.token || "";
+    showModal(`<h3>MV3 浏览器自动保活伴生扩展（零手动续期）</h3>
+      <p class="hint" style="margin-bottom:10px">原理：借用你日常 Chrome / Edge 原生 Cookie 轮换机制，每 20 分钟向本机 <span class="mono">127.0.0.1:8765</span> 静默同步最新会话，无数据库锁、无风控掉线。</p>
+      <div class="form-grid">
+        <label class="full">本机配对 Token（仅限 127.0.0.1 可读，导出时自动脱敏）
+          <div class="path-row">
+            <input id="mv3TokenField" class="mono" readonly value="${esc(token)}">
+            <button class="btn sm primary" type="button" onclick="copyMv3Token()">复制 Token</button>
+          </div>
+        </label>
+        <div class="full" style="font-size:12.5px;line-height:1.65;padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--line)">
+          <b>30 秒安装步骤：</b><br>
+          1. 在 Chrome 打开 <span class="mono">chrome://extensions/</span>（Edge 打开 <span class="mono">edge://extensions/</span>），开启右上角「开发者模式」；<br>
+          2. 点击「加载已解压的扩展程序」，选中仓库下的 <span class="mono">browser_extension</span> 文件夹；<br>
+          3. 点开扩展图标，点击「自动配对」核对邮箱后点击「保存并同步」即可永久自动保活。
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn primary" onclick="closeModal()">完成</button>
+      </div>`);
+  }catch(e){ toast("读取保活配对信息失败: " + e.message, true); }
+}
+
+async function copyMv3Token(){
+  const el = $("#mv3TokenField");
+  if(!el) return;
+  try{
+    await navigator.clipboard.writeText(el.value);
+    toast("已复制本机配对 Token");
+  }catch{
+    el.select();
+    document.execCommand("copy");
+    toast("已复制本机配对 Token");
   }
 }
 
@@ -2291,6 +2373,7 @@ function renderLedgerAndSettings(){
   $("#stCouplingMode").value = s.coupling_mode || "shared_with_drive_fallback";
   $("#stSafetyBuf").value = s.safety_buffer_pct || "10";
   $("#stPollMin").value = s.poll_interval_min || "12";
+  if($("#stProactiveRefreshH")) $("#stProactiveRefreshH").value = s.proactive_refresh_hours || "4";
   $("#stDelayMin").value = s.task_delay_min_sec || "8";
   $("#stDelayMax").value = s.task_delay_max_sec || "18";
   $("#stLang").value = (s.default_language || "zh_Hans").replace("zh-Hans", "zh_Hans");
@@ -2926,6 +3009,7 @@ async function saveStrategySettings(){
       coupling_mode:$("#stCouplingMode").value,
       safety_buffer_pct:$("#stSafetyBuf").value,
       poll_interval_min:$("#stPollMin").value,
+      proactive_refresh_hours:$("#stProactiveRefreshH") ? $("#stProactiveRefreshH").value : "4",
       task_delay_min_sec:$("#stDelayMin").value,
       task_delay_max_sec:$("#stDelayMax").value,
       default_language:$("#stLang").value,

@@ -4,6 +4,23 @@
 
 ---
 
+## [2026-12-01 19:03:35 +08:00] 批次 02 · 原生常驻服务上线、主控台保活/到期预警雷达与 MV3 一键配对弹窗
+
+### 精确改动台账
+
+| 时间戳 (+08:00) | 模块 / 阶段 | 改动文件 / 系统状态 | 核心优化内容 |
+| :--- | :--- | :--- | :--- |
+| `2026-12-01 16:49:18` | **批次 01 发版入库** | Git `main @ e357059` | 完成零隐私扫描（0 hits），提交并推送 17 个文件至 `origin/main` 并 `git pull --ff-only` 同步确认 |
+| `2026-12-01 16:49:55` | **原生自启服务上线** | Windows 计划任务 `NotebookLM-Fleet-Daemon` | 实机运行 `scripts/install_autostart_task.ps1 -StartNow`，服务稳定运行于 `http://127.0.0.1:8765`；实测 `/api/system/diagnostics` 确认 `interactive_desktop: true`、`desktop_name: "Default"`（彻底脱离 `exebox` 隔离桌面），到期雷达即时检出 2 个将于 20 天后到期账号 |
+| `2026-12-01 16:50:50` | **前端文件保护恢复** | `web/index.html` | 检出工作区 `web/index.html` 曾被意外覆盖为旧版 `v0.1.0` 缓存，备份后安全从 `HEAD` 恢复完整 4,855 行 `v0.4.x` 版本 |
+| `2026-12-01 19:02:52` | **M5 · 控制台雷达与 MV3 配对** | `web/index.html` | 新增首页实时状态条 `#dashKeepaliveBanner`（展示原生桌面状态、Ch1/Ch2 健康计数、主动续期间隔、MV3 配对状态与 30 天到期预警胶囊）；新增 `openKeepaliveGuideModal()` 一键读取并复制本机配对 Token；在「台账策略」表单补齐 `主动温态续期间隔 (小时)` (`#stProactiveRefreshH`) 读写联动 |
+
+### 实测验证结果
+- **前端语法与 DOM 校验**：`node --check` 校验合并脚本 `OK`；新增 DOM ID（`dashKeepaliveBanner` / `stProactiveRefreshH` / `mv3TokenField`）全量存在
+- **实盘服务验证**：`GET http://127.0.0.1:8765/` 返回 `HTTP 200`（`254,767` 字符），四项新 UI 锚点全部生效
+
+---
+
 ## [2026-12-01 16:39:13 +08:00] 批次 01 · 会话长效保活架构升级、MV3 伴生扩展、原生自启与诊断雷达
 
 ### 目标清单（对齐双对话镜像审计 P0/P1 结论）
