@@ -181,6 +181,10 @@ async def get_dashboard() -> dict[str, Any]:
     colab_jobs_count = int(colab_rows[0]["cnt"] or 0) if colab_rows else 0
     baidu_state = baidu_auth_manager.status_summary()
 
+    safe_settings = {
+        k: ("<REDACTED>" if k == "cookie_heartbeat_token" and v else v)
+        for k, v in settings.items()
+    }
     return {
         "kpis": {
             "accounts_total": len(accounts),
@@ -210,20 +214,26 @@ async def get_dashboard() -> dict[str, Any]:
             "enabled": settings.get("official_api_enabled", "false") == "true",
             "project_id": settings.get("official_api_project_id", ""),
         },
-        "settings": settings,
+        "settings": safe_settings,
     }
 
 
 @app.get("/api/settings")
 async def read_settings() -> dict[str, Any]:
+    raw_settings = await get_settings_map()
+    safe_settings = {
+        k: ("<REDACTED>" if k == "cookie_heartbeat_token" and v else v)
+        for k, v in raw_settings.items()
+    }
     return {
-        "settings": await get_settings_map(),
+        "settings": safe_settings,
         "client_secret_present": official_api.has_client_secret(),
     }
 
 
 _SETTINGS_INT_BOUNDS: dict[str, tuple[int, int]] = {
     "poll_interval_min": (2, 1440),
+    "proactive_refresh_hours": (1, 24),
     "colab_daily_limit_gb": (50, 740),
     "safety_buffer_pct": (0, 80),
     "task_delay_min_sec": (0, 300),
@@ -237,7 +247,7 @@ def _sanitize_settings_updates(updates: dict[str, Any]) -> dict[str, str]:
     clean: dict[str, str] = {}
     for raw_k, raw_v in updates.items():
         k = str(raw_k).strip()
-        if not k:
+        if not k or k == "cookie_heartbeat_token":
             continue
         if k == "default_language":
             try:

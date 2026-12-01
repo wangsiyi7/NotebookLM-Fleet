@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "NotebookLM-Fleet Session Keepalive",
+  "version": "1.0.0",
+  "description": "Passively mirrors freshly rotated Google/NotebookLM cookies from your real Chrome/Edge profile to local NotebookLM-Fleet (127.0.0.1 only).",
+  "permissions": [
+    "cookies",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.google.com/*",
+    "https://notebook.google.com/*",
+    "https://notebooklm.google.com/*",
+    "https://accounts.google.com/*",
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "NotebookLM-Fleet Keepalive",
+    "default_popup": "popup.html"
+  }
+}

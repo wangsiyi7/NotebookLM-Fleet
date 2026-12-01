@@ -4,13 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
-from notebooklm.auth import MINIMUM_REQUIRED_COOKIES
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from ..adapters import browser_takeover, nlm_py_adapter, official_api
@@ -28,7 +25,6 @@ from ..db import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/accounts", tags=["accounts"])
-_BG_OAUTH_TASKS: set[asyncio.Task[Any]] = set()
 
 
 class AccountCreate(BaseModel):
@@ -55,8 +51,7 @@ class AccountUpdate(BaseModel):
 
 
 class OpenBrowserRequest(BaseModel):
-    url: str = "https://notebook.google.com/"
-    browser: str = Field(default="chrome", pattern="^(chrome|edge|auto)$")
+    url: str = "https://notebooklm.google.com/"
 
 
 class ImportCookiesRawRequest(BaseModel):
@@ -78,19 +73,6 @@ async def list_accounts() -> dict[str, Any]:
     for acct in accounts:
         local = nlm_py_adapter.check_local_auth(acct["nlm_profile"])
         acct["local_cookie_exists"] = local["exists"]
-        acct["has_lsid"] = bool(local.get("has_lsid"))
-        acct["has_osid"] = bool(local.get("has_osid"))
-        acct["persistence_level"] = local.get("persistence_level", "none")
-        profile_dir = (acct.get("chrome_profile_dir") or "").strip()
-        has_browser_prof = False
-        if profile_dir:
-            chrome_dir = browser_takeover.resolve_browser_profile_dir(profile_dir, "chrome")
-            edge_dir = browser_takeover.resolve_browser_profile_dir(profile_dir, "edge")
-            has_browser_prof = (
-                browser_takeover._profile_has_cookies(chrome_dir)
-                or browser_takeover._profile_has_cookies(edge_dir)
-            )
-        acct["has_browser_profile"] = has_browser_prof
         acct["oauth_status_live"] = official_api.check_oauth_status(acct["alias"])
     return {
         "accounts": accounts,
@@ -214,9 +196,7 @@ async def _launch_oauth_session(acct: dict[str, Any]) -> tuple[str, int]:
                 (account_id,),
             )
 
-    task = asyncio.create_task(_run_and_save())
-    _BG_OAUTH_TASKS.add(task)
-    task.add_done_callback(_BG_OAUTH_TASKS.discard)
+    asyncio.create_task(_run_and_save())
     return auth_url, port
 
 
@@ -257,153 +237,19 @@ async def oauth_account_redirect(account_id: int) -> Any:
     return RedirectResponse(url=auth_url, status_code=302, headers={"Cache-Control": "no-store"})
 
 
-async def _ensure_cdp_port(acct: dict[str, Any]) -> int:
-    if acct.get("cdp_port"):
-        return int(acct["cdp_port"])
-    port = await next_cdp_port()
-    await execute("UPDATE accounts SET cdp_port = ? WHERE id = ?", (port, int(acct["id"])))
-    return port
-
-
 @router.post("/{account_id}/open-browser")
-async def open_account_chrome(
-    account_id: int,
-    request: Request,
-    body: OpenBrowserRequest | None = None,
-) -> dict[str, Any]:
+async def open_account_chrome(account_id: int, body: OpenBrowserRequest | None = None) -> dict[str, Any]:
     acct = await fetch_one("SELECT * FROM accounts WHERE id = ?", (account_id,))
     if acct is None:
         raise HTTPException(status_code=404, detail="账号不存在")
-    raw_url = body.url if body else "https://notebook.google.com/"
-    browser = body.browser if body else "chrome"
-    cdp_port = await _ensure_cdp_port(acct)
+    url = body.url if body else "https://notebooklm.google.com/"
+    cdp_port = int(acct.get("cdp_port") or await next_cdp_port())
     try:
-        login_url = browser_takeover.build_google_login_url(acct.get("email"), raw_url)
-        res = await asyncio.to_thread(
-            browser_takeover.open_account_browser,
-            acct["alias"],
-            acct["chrome_profile_dir"],
-            cdp_port,
-            url=login_url,
-            browser=browser,
+        return browser_takeover.open_account_browser(
+            acct["alias"], acct["chrome_profile_dir"], cdp_port, url=url
         )
-        res["script_download_url"] = (
-            f"/api/accounts/{account_id}/login-script.cmd?browser={res['browser']}"
-        )
-        return res
-    except (ValueError, FileNotFoundError) as exc:
+    except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/{account_id}/launch-cmd-login")
-async def launch_account_cmd_login(
-    account_id: int,
-    request: Request,
-    body: OpenBrowserRequest | None = None,
-) -> dict[str, Any]:
-    """Open an interactive Windows CMD + Chrome/Edge login terminal (or generate a 1-click script on isolated desktop)."""
-    acct = await fetch_one("SELECT * FROM accounts WHERE id = ?", (account_id,))
-    if acct is None:
-        raise HTTPException(status_code=404, detail="账号不存在")
-    raw_url = body.url if body else "https://notebook.google.com/"
-    browser = body.browser if body else "chrome"
-    cdp_port = await _ensure_cdp_port(acct)
-    try:
-        login_url = browser_takeover.build_google_login_url(acct.get("email"), raw_url)
-        capture_url = str(request.base_url).rstrip("/") + f"/api/accounts/{account_id}/capture-cdp"
-        res = await asyncio.to_thread(
-            browser_takeover.launch_cmd_login_console,
-            alias=acct["alias"],
-            chrome_profile_dir=acct["chrome_profile_dir"],
-            cdp_port=cdp_port,
-            url=login_url,
-            browser=browser,
-            api_capture_url=capture_url,
-        )
-        res["script_download_url"] = (
-            f"/api/accounts/{account_id}/login-script.cmd?browser={res['browser']}"
-        )
-        return res
-    except (ValueError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/{account_id}/login-script.cmd")
-async def download_account_login_script(
-    account_id: int,
-    request: Request,
-    browser: str = Query(default="chrome", pattern="^(chrome|edge|auto)$"),
-    url: str = Query(default="https://notebook.google.com/"),
-) -> PlainTextResponse:
-    """Download a self-contained Windows .cmd login script that runs directly on WinSta0\\Default."""
-    acct = await fetch_one("SELECT * FROM accounts WHERE id = ?", (account_id,))
-    if acct is None:
-        raise HTTPException(status_code=404, detail="账号不存在")
-    cdp_port = await _ensure_cdp_port(acct)
-    try:
-        login_url = browser_takeover.build_google_login_url(acct.get("email"), url)
-        capture_url = str(request.base_url).rstrip("/") + f"/api/accounts/{account_id}/capture-cdp"
-        script = await asyncio.to_thread(
-            browser_takeover.generate_windows_login_cmd_script,
-            alias=acct["alias"],
-            chrome_profile_dir=acct["chrome_profile_dir"],
-            cdp_port=cdp_port,
-            url=login_url,
-            browser=browser,
-            api_capture_url=capture_url,
-        )
-    except (ValueError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    safe_alias = re.sub(r"[^A-Za-z0-9._-]+", "_", acct["alias"]).strip("_") or f"account_{account_id}"
-    return PlainTextResponse(
-        content=script,
-        media_type="application/octet-stream; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="login_{safe_alias}.cmd"'},
-    )
-
-
-@router.post("/{account_id}/refresh-session")
-async def refresh_account_session(account_id: int) -> dict[str, Any]:
-    """Silently renew short-lived NotebookLM tokens using the account's persistent Chrome/Edge profile."""
-    acct = await fetch_one("SELECT * FROM accounts WHERE id = ?", (account_id,))
-    if acct is None:
-        raise HTTPException(status_code=404, detail="账号不存在")
-    res = await browser_takeover.silent_refresh_cookies_from_profile(
-        acct["chrome_profile_dir"],
-        cdp_port=acct.get("cdp_port"),
-        target_url="https://notebook.google.com/",
-    )
-    cookies = res.get("cookies") or []
-    if not res.get("refreshed") or not cookies:
-        return {
-            "ok": False,
-            "refreshed": False,
-            "reason": res.get("reason") or "no_browser_profile",
-            "detail": "未能从独立 Chrome/Edge 配置目录静默续期（可能尚未通过独立窗口登录，或 Google 账号需要重新输入密码）。",
-        }
-    try:
-        saved = nlm_py_adapter.import_cookies_into_profile(
-            acct["nlm_profile"],
-            cookies,
-            email=acct["email"],
-            authuser=0,
-        )
-    except ValueError as exc:
-        return {
-            "ok": False,
-            "refreshed": False,
-            "reason": "login_required",
-            "final_url": res.get("final_url"),
-            "detail": f"独立浏览器内的 Google 会话已失效，需要重新登录: {exc}",
-        }
-    quota = await poll_one_account(account_id, auto_refresh=False)
-    return {
-        "ok": quota.get("nlm_auth_status") == "ok",
-        "refreshed": True,
-        "source": res.get("source"),
-        "saved": saved,
-        "quota": quota,
-    }
 
 
 @router.post("/{account_id}/poll-quota")
@@ -421,49 +267,22 @@ async def poll_all() -> dict[str, Any]:
 
 
 @router.post("/{account_id}/capture-cdp")
-async def capture_cdp_session(account_id: int, silent: bool = False) -> dict[str, Any]:
-    """Capture Google/NotebookLM cookies from this account's isolated CDP Chrome/Edge without closing it."""
+async def capture_cdp_session(account_id: int) -> dict[str, Any]:
+    """Capture Google/NotebookLM cookies from this account's isolated CDP Chrome without closing it."""
     acct = await fetch_one("SELECT * FROM accounts WHERE id = ?", (account_id,))
     if acct is None:
         raise HTTPException(status_code=404, detail="账号不存在")
     cdp_port = int(acct.get("cdp_port") or 9222)
     try:
         raw_cookies = await browser_takeover.capture_cdp_cookies(cdp_port)
-        if silent:
-            names = {
-                str(c.get("name") or "").strip()
-                for c in raw_cookies
-                if isinstance(c, dict) and str(c.get("value") or "").strip()
-            }
-            has_app_osid = any(
-                str(c.get("name") or "").strip() in ("OSID", "__Secure-OSID", "__Host-OSID")
-                and str(c.get("domain") or "").lstrip(".").lower()
-                in ("notebook.google.com", "notebooklm.google.com")
-                for c in raw_cookies
-                if isinstance(c, dict) and str(c.get("value") or "").strip()
-            )
-            has_lsid_binding = {"LSID", "APISID", "SAPISID"} <= names
-            if (set(MINIMUM_REQUIRED_COOKIES) - names) or (not has_app_osid and not has_lsid_binding):
-                return {
-                    "ok": False,
-                    "waiting": True,
-                    "detail": "等待在弹出的浏览器窗口中登录 Google 并进入 notebook.google.com 主页…",
-                }
         saved = nlm_py_adapter.import_cookies_into_profile(
-            acct["nlm_profile"], raw_cookies, email=acct["email"], authuser=0
+            acct["nlm_profile"], raw_cookies, email=acct["email"]
         )
     except (RuntimeError, ValueError) as exc:
-        if silent:
-            return {"ok": False, "waiting": True, "detail": str(exc)}
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     quota = await poll_one_account(account_id)
-    return {
-        "ok": quota.get("nlm_auth_status") == "ok",
-        "waiting": False,
-        "saved": saved,
-        "quota": quota,
-    }
+    return {"ok": quota.get("nlm_auth_status") == "ok", "saved": saved, "quota": quota}
 
 
 @router.post("/{account_id}/import-cookies-raw")
@@ -473,86 +292,38 @@ async def import_cookies_raw(account_id: int, body: ImportCookiesRawRequest) -> 
     if acct is None:
         raise HTTPException(status_code=404, detail="账号不存在")
     try:
-        cookies, meta = nlm_py_adapter.parse_raw_cookie_bundle(body.raw_input)
+        cookies = nlm_py_adapter.parse_raw_cookie_input(body.raw_input)
         saved = nlm_py_adapter.import_cookies_into_profile(
-            acct["nlm_profile"],
-            cookies,
-            email=acct["email"],
-            authuser=meta.get("authuser"),
+            acct["nlm_profile"], cookies, email=acct["email"]
         )
-        saved["source_host"] = meta.get("source_host")
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     quota = await poll_one_account(account_id)
-    if quota.get("nlm_auth_status") != "ok" and meta.get("source_host") == "notebooklm.google.com":
-        prev_err = (quota.get("error_msg") or "").strip()
-        hint = "提示：Google 已迁移主域名至 notebook.google.com，若浏览器已自动跳转，请复制跳转后 notebook.google.com 页面请求对应的 cURL。"
-        quota["error_msg"] = f"{prev_err}\n{hint}" if prev_err else hint
     return {"ok": quota.get("nlm_auth_status") == "ok", "saved": saved, "quota": quota}
 
 
 @router.post("/{account_id}/import-browser-cookies")
 async def import_browser_cookies(account_id: int) -> dict[str, Any]:
-    """Extract cookies from this account's running isolated Chrome (CDP) first, or fallback to local Chrome."""
+    """Attempt quick cookie extraction from local Chrome for an already-signed-in account."""
     import subprocess
     import sys
 
     acct = await fetch_one("SELECT * FROM accounts WHERE id = ?", (account_id,))
     if acct is None:
         raise HTTPException(status_code=404, detail="账号不存在")
-
-    cdp_port = int(acct.get("cdp_port") or 9222)
-    if await asyncio.to_thread(browser_takeover._is_cdp_alive, cdp_port):
-        try:
-            raw_cookies = await browser_takeover.capture_cdp_cookies(cdp_port)
-            saved = nlm_py_adapter.import_cookies_into_profile(
-                acct["nlm_profile"], raw_cookies, email=acct["email"], authuser=0
-            )
-        except (RuntimeError, ValueError) as exc:
-            return {
-                "ok": False,
-                "source": "cdp",
-                "status": "unauthenticated",
-                "detail": str(exc),
-            }
-        quota = await poll_one_account(account_id)
-        return {
-            "ok": quota.get("nlm_auth_status") == "ok",
-            "source": "cdp",
-            "status": quota.get("nlm_auth_status"),
-            "saved": saved,
-            "quota": quota,
-            "detail": quota.get("error_msg"),
-        }
-
-    from ..core.win_runtime import is_frozen
-
-    if is_frozen():
-        cmd = [
-            sys.executable,
-            "--nlm-cli",
-            "-p",
-            acct["nlm_profile"],
-            "login",
-            "--browser-cookies",
-            "chrome",
-            "--account",
-            acct["email"],
-        ]
-    else:
-        cmd = [
-            sys.executable,
-            "-m",
-            "notebooklm",
-            "-p",
-            acct["nlm_profile"],
-            "login",
-            "--browser-cookies",
-            "chrome",
-            "--account",
-            acct["email"],
-        ]
+    cmd = [
+        sys.executable,
+        "-m",
+        "notebooklm",
+        "-p",
+        acct["nlm_profile"],
+        "login",
+        "--browser-cookies",
+        "chrome",
+        "--account",
+        acct["email"],
+    ]
     proc = await asyncio.to_thread(
         subprocess.run,
         cmd,
@@ -566,11 +337,11 @@ async def import_browser_cookies(account_id: int) -> dict[str, Any]:
             "UPDATE accounts SET nlm_auth_status = 'ok', updated_at = datetime('now', 'localtime') WHERE id = ?",
             (account_id,),
         )
-        return {"ok": True, "source": "rookie", "status": "ok", "output": (proc.stdout or proc.stderr)[:500]}
+        return {"ok": True, "status": "ok", "output": (proc.stdout or proc.stderr)[:500]}
     raw_detail = (proc.stderr or proc.stdout or "").strip()
     if "database is locked" in raw_detail.lower():
         detail = (
-            "日常 Chrome 正在运行导致本地 Cookie 库被系统锁定。无需关闭 Chrome，请点「弹出专属Chrome」登录后再点同步，或用「一键登录会话」5 秒粘贴 cURL。\n原始提示: "
+            "日常 Chrome 正在运行导致本地 Cookie 库被系统锁定。无需关闭 Chrome，请点击「一键登录会话」使用纯净专属 Chrome 同步或 5 秒粘贴 cURL 导入。\n原始提示: "
             + raw_detail
         )[:500]
     else:
@@ -580,7 +351,6 @@ async def import_browser_cookies(account_id: int) -> dict[str, Any]:
         )[:500]
     return {
         "ok": False,
-        "source": "rookie",
         "status": local["status"],
         "detail": detail,
     }

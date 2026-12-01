@@ -85,6 +85,36 @@ def _get_lock(profile_name: str) -> asyncio.Lock:
     return lock
 
 
+def get_storage_age_hours(profile_name: str) -> float | None:
+    """Return hours elapsed since storage_state.json was last written, or None if missing."""
+    storage_path = get_storage_path(profile=profile_name)
+    if not storage_path.exists():
+        return None
+    try:
+        mtime = storage_path.stat().st_mtime
+        return max(0.0, (datetime.now().timestamp() - mtime) / 3600.0)
+    except OSError:
+        return None
+
+
+def get_saved_authuser(profile_name: str) -> int:
+    """Read the persisted Google authuser slot from storage_state.json (defaults to 0)."""
+    storage_path = get_storage_path(profile=profile_name)
+    if not storage_path.exists():
+        return 0
+    try:
+        data = json.loads(storage_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            nb_meta = data.get("notebooklm")
+            if isinstance(nb_meta, dict) and isinstance(nb_meta.get("account"), dict):
+                raw = nb_meta["account"].get("authuser")
+                if type(raw) is int and raw >= 0:
+                    return raw
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
 def discover_existing_profiles() -> list[dict[str, Any]]:
     """Return existing ~/.notebooklm/profiles/* entries with local cookie health."""
     profiles = []
@@ -660,6 +690,7 @@ async def generate_and_download(
     source_ids: list[str] | None = None,
     title_prefix: str = "",
     on_started: Callable[[str, str | None], Any] | None = None,
+    on_download_auth_error: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Generate a Studio artifact and download it locally (or defer via later=True)."""
     resolved_lang, language_note = resolve_studio_language_for_kind(kind, language)
@@ -804,30 +835,55 @@ async def generate_and_download(
     artifact_id = final_status.task_id or task_id
 
     # Phase 3 (locked): download the finished Studio artifact to local Drive Hub.
-    async with _get_lock(profile_name):
-        async with NotebookLMClient.from_storage(profile=profile_name, keepalive=600.0) as dl_client:
-            if kind == "audio":
-                await dl_client.artifacts.download_audio(notebook_id, str(target), artifact_id=artifact_id)
-            elif kind in ("video", "cinematic_video"):
-                await dl_client.artifacts.download_video(notebook_id, str(target), artifact_id=artifact_id)
-            elif kind == "slide_deck":
-                await dl_client.artifacts.download_slide_deck(
-                    notebook_id, str(target), artifact_id=artifact_id, output_format="pdf"
-                )
-            elif kind == "quiz":
-                await dl_client.artifacts.download_quiz(
-                    notebook_id, str(target), artifact_id=artifact_id, output_format="markdown"
-                )
-            elif kind == "flashcards":
-                await dl_client.artifacts.download_flashcards(
-                    notebook_id, str(target), artifact_id=artifact_id, output_format="markdown"
-                )
-            elif kind == "infographic":
-                await dl_client.artifacts.download_infographic(notebook_id, str(target), artifact_id=artifact_id)
-            elif kind in ("report", "study_guide"):
-                await dl_client.artifacts.download_report(notebook_id, str(target), artifact_id=artifact_id)
-            elif kind == "data_table":
-                await dl_client.artifacts.download_data_table(notebook_id, str(target), artifact_id=artifact_id)
+    # Long-running renders (e.g., 30+ min cinematic_video) can see short-lived media cookies
+    # expire before download; retry once after invoking on_download_auth_error if provided.
+    async def _download_once() -> None:
+        async with _get_lock(profile_name):
+            async with NotebookLMClient.from_storage(profile=profile_name, keepalive=600.0) as dl_client:
+                if kind == "audio":
+                    await dl_client.artifacts.download_audio(notebook_id, str(target), artifact_id=artifact_id)
+                elif kind in ("video", "cinematic_video"):
+                    await dl_client.artifacts.download_video(notebook_id, str(target), artifact_id=artifact_id)
+                elif kind == "slide_deck":
+                    await dl_client.artifacts.download_slide_deck(
+                        notebook_id, str(target), artifact_id=artifact_id, output_format="pdf"
+                    )
+                elif kind == "quiz":
+                    await dl_client.artifacts.download_quiz(
+                        notebook_id, str(target), artifact_id=artifact_id, output_format="markdown"
+                    )
+                elif kind == "flashcards":
+                    await dl_client.artifacts.download_flashcards(
+                        notebook_id, str(target), artifact_id=artifact_id, output_format="markdown"
+                    )
+                elif kind == "infographic":
+                    await dl_client.artifacts.download_infographic(notebook_id, str(target), artifact_id=artifact_id)
+                elif kind in ("report", "study_guide"):
+                    await dl_client.artifacts.download_report(notebook_id, str(target), artifact_id=artifact_id)
+                elif kind == "data_table":
+                    await dl_client.artifacts.download_data_table(notebook_id, str(target), artifact_id=artifact_id)
+
+    try:
+        await _download_once()
+    except Exception as dl_exc:  # noqa: BLE001
+        err_low = str(dl_exc).lower()
+        is_auth_dl_err = isinstance(dl_exc, AuthError) or any(
+            tok in err_low for tok in ("http 401", "http 403", "authentication failed", "unauthorized", "forbidden")
+        )
+        if is_auth_dl_err and on_download_auth_error is not None:
+            logger.warning(
+                "Artifact download auth error for %s (%s), attempting silent session refresh and single retry: %s",
+                profile_name,
+                kind,
+                dl_exc,
+            )
+            refreshed = await on_download_auth_error()
+            if refreshed:
+                await _download_once()
+            else:
+                raise
+        else:
+            raise
 
     return {
         "status": "done",

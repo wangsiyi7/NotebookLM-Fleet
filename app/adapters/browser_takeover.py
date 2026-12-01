@@ -502,64 +502,66 @@ def launch_cmd_login_console(
     }
 
 
+def _cookie_db_path(profile_path: Path) -> Path | None:
+    for rel in (
+        Path("Default") / "Network" / "Cookies",
+        Path("Default") / "Cookies",
+    ):
+        cand = profile_path / rel
+        if cand.exists() and cand.is_file():
+            return cand
+    return None
+
+
+def _cookie_db_size(profile_path: Path) -> int:
+    cand = _cookie_db_path(profile_path)
+    if cand is None:
+        return 0
+    try:
+        return int(cand.stat().st_size)
+    except OSError:
+        return 0
+
+
 def _profile_has_cookies(profile_path: Path) -> bool:
-    return (
-        (profile_path / "Default" / "Network" / "Cookies").exists()
-        or (profile_path / "Default" / "Cookies").exists()
-    )
+    return _cookie_db_path(profile_path) is not None
 
 
-async def silent_refresh_cookies_from_profile(
-    profile_dir: str | Path,
-    *,
-    cdp_port: int | None = None,
-    browser: str = "auto",
-    target_url: str = "https://notebook.google.com/",
-    wait_seconds: float = 8.0,
+def _cookies_have_valid_session(cookies: list[dict[str, Any]], final_url: str = "") -> bool:
+    """Verify captured cookies represent an active signed-in NotebookLM session (not anonymous)."""
+    if final_url:
+        host = (urllib.parse.urlparse(final_url).hostname or "").lower()
+        if host == "accounts.google.com":
+            return False
+    names: set[str] = set()
+    has_osid = False
+    osid_domains = {
+        "notebook.google.com",
+        ".notebook.google.com",
+        "notebooklm.google.com",
+        ".notebooklm.google.com",
+    }
+    for c in cookies:
+        if not isinstance(c, dict):
+            continue
+        cname = str(c.get("name") or "").strip()
+        cval = str(c.get("value") or "").strip()
+        cdomain = str(c.get("domain") or "").strip().lower()
+        if not cname or not cval:
+            continue
+        names.add(cname)
+        if cname in {"OSID", "__Secure-OSID", "__Host-OSID"} and cdomain in osid_domains:
+            has_osid = True
+    has_google_sid = "SID" in names and bool(names & {"__Secure-1PSID", "__Secure-1PSIDTS", "SAPISID"})
+    return has_google_sid and has_osid
+
+
+async def _probe_single_headless_profile(
+    chosen_browser: str,
+    active_profile: Path,
+    clean_url: str,
+    wait_seconds: float,
 ) -> dict[str, Any]:
-    """Silently refresh short-lived session cookies using the persistent Chromium profile.
-
-    Works either against an already-open CDP browser on ``cdp_port`` or by starting a
-    short-lived ``--headless=new`` browser against the saved user-data-dir so long-lived
-    ``LSID``/``SID`` cookies mint fresh ``OSID`` and ``__Secure-1PSIDTS`` tokens.
-    """
-    clean_url = _validate_http_url(target_url)
-
-    # If the user's isolated GUI browser is already running on cdp_port, capture directly.
-    if cdp_port is not None:
-        port_num = int(cdp_port)
-        if await asyncio.to_thread(_is_cdp_alive, port_num):
-            cookies = await capture_cdp_cookies(port_num)
-            return {
-                "refreshed": bool(cookies),
-                "cookies": cookies,
-                "source": "live_cdp",
-                "final_url": clean_url,
-            }
-
-    base_dir = Path(profile_dir)
-    candidates: list[tuple[str, Path]] = [
-        ("chrome", resolve_browser_profile_dir(base_dir, "chrome")),
-        ("edge", resolve_browser_profile_dir(base_dir, "edge")),
-    ]
-    if browser == "edge":
-        candidates.reverse()
-
-    chosen_browser = ""
-    active_profile: Path | None = None
-    for b_name, p_dir in candidates:
-        if _profile_has_cookies(p_dir):
-            chosen_browser = b_name
-            active_profile = p_dir
-            break
-
-    if active_profile is None:
-        return {
-            "refreshed": False,
-            "cookies": [],
-            "reason": "no_browser_profile",
-        }
-
     try:
         resolved_browser, exe = find_browser_executable(chosen_browser)
     except FileNotFoundError:
@@ -639,7 +641,11 @@ async def silent_refresh_cookies_from_profile(
                                 if cur.startswith(
                                     ("https://notebook.google.com", "https://notebooklm.google.com")
                                 ):
-                                    await asyncio.sleep(1.0)
+                                    await asyncio.sleep(1.5)
+                                    page_deadline = 0.0
+                                    break
+                                if cur.startswith("https://accounts.google.com/"):
+                                    # Redirected to login wall; no need to burn remaining wait budget.
                                     page_deadline = 0.0
                                     break
                 except Exception:  # noqa: BLE001
@@ -649,9 +655,11 @@ async def silent_refresh_cookies_from_profile(
                 await asyncio.sleep(0.5)
 
         cookies = await capture_cdp_cookies(temp_port)
+        valid_session = _cookies_have_valid_session(cookies, final_url=last_url)
         return {
-            "refreshed": bool(cookies),
-            "cookies": cookies,
+            "refreshed": valid_session,
+            "cookies": cookies if valid_session else [],
+            "reason": "ok" if valid_session else "not_signed_in_or_missing_osid",
             "source": f"headless_{resolved_browser}",
             "browser": resolved_browser,
             "profile_dir": str(active_profile),
@@ -672,6 +680,71 @@ async def silent_refresh_cookies_from_profile(
                 await asyncio.to_thread(proc.wait, 3)
             except Exception:  # noqa: BLE001
                 proc.kill()
+
+
+async def silent_refresh_cookies_from_profile(
+    profile_dir: str | Path,
+    *,
+    cdp_port: int | None = None,
+    browser: str = "auto",
+    target_url: str = "https://notebook.google.com/",
+    wait_seconds: float = 8.0,
+) -> dict[str, Any]:
+    """Silently refresh short-lived session cookies using the persistent Chromium profile.
+
+    Ranks available Chrome/Edge profiles by actual Cookie DB size (avoiding empty 20KB
+    fresh Chrome profiles shadowing a logged-in Edge profile) and strictly verifies
+    that captured cookies contain a valid signed-in SID + OSID pair before reporting success.
+    """
+    clean_url = _validate_http_url(target_url)
+
+    # If the user's isolated GUI browser is already running on cdp_port, capture directly.
+    if cdp_port is not None:
+        port_num = int(cdp_port)
+        if await asyncio.to_thread(_is_cdp_alive, port_num):
+            cookies = await capture_cdp_cookies(port_num)
+            if _cookies_have_valid_session(cookies):
+                return {
+                    "refreshed": True,
+                    "cookies": cookies,
+                    "source": "live_cdp",
+                    "final_url": clean_url,
+                }
+
+    base_dir = Path(profile_dir)
+    raw_candidates: list[tuple[str, Path]] = [
+        ("chrome", resolve_browser_profile_dir(base_dir, "chrome")),
+        ("edge", resolve_browser_profile_dir(base_dir, "edge")),
+    ]
+    if browser == "edge":
+        raw_candidates.reverse()
+
+    existing_candidates: list[tuple[int, int, str, Path]] = []
+    for idx, (b_name, p_dir) in enumerate(raw_candidates):
+        sz = _cookie_db_size(p_dir)
+        if sz > 0:
+            # Prefer larger Cookie DBs first (logged-in profile > 20KB empty template), tie-break by requested order.
+            existing_candidates.append((-sz, idx, b_name, p_dir))
+
+    if not existing_candidates:
+        return {
+            "refreshed": False,
+            "cookies": [],
+            "reason": "no_browser_profile",
+        }
+
+    existing_candidates.sort()
+    last_attempt: dict[str, Any] = {
+        "refreshed": False,
+        "cookies": [],
+        "reason": "no_valid_session_in_profiles",
+    }
+    for _neg_sz, _idx, b_name, p_dir in existing_candidates:
+        attempt = await _probe_single_headless_profile(b_name, p_dir, clean_url, wait_seconds)
+        if attempt.get("refreshed"):
+            return attempt
+        last_attempt = attempt
+    return last_attempt
 
 
 async def _cdp_call(ws_url: str, method: str, req_id: int = 1) -> dict[str, Any]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import platform
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ from ..core.win_runtime import (
     pick_folder_native,
     reveal_in_explorer,
 )
-from ..db import fetch_one, get_settings_map, set_settings_map
+from ..db import fetch_all, fetch_one, get_settings_map, set_settings_map
 from .workspace import get_allowed_roots, is_sensitive_path
 
 router = APIRouter(prefix="/api/system", tags=["system"])
@@ -262,6 +263,42 @@ async def get_system_diagnostics(request: Request) -> dict[str, Any]:
 
     all_paths = _collect_route_paths(request.app.routes)
     colab_relay_mounted = "/api/colab-relay/status" in all_paths
+
+    acct_rows = await fetch_all(
+        "SELECT id, alias, tier, enabled, nlm_auth_status, official_oauth_status, expire_date FROM accounts ORDER BY id ASC"
+    )
+    today = date.today()
+    expiring_soon: list[dict[str, Any]] = []
+    ch2_ok = 0
+    ch2_expired = 0
+    ch1_ok = 0
+    for a in acct_rows:
+        if not a.get("enabled"):
+            continue
+        if a.get("nlm_auth_status") == "ok":
+            ch2_ok += 1
+        elif a.get("nlm_auth_status") == "expired":
+            ch2_expired += 1
+        if a.get("official_oauth_status") == "ok":
+            ch1_ok += 1
+        raw_exp = (a.get("expire_date") or "").strip()
+        if raw_exp:
+            try:
+                exp_dt = date.fromisoformat(raw_exp[:10])
+                days_left = (exp_dt - today).days
+                if days_left <= 30:
+                    expiring_soon.append(
+                        {
+                            "id": a["id"],
+                            "alias": a["alias"],
+                            "tier": a["tier"],
+                            "expire_date": raw_exp[:10],
+                            "days_left": days_left,
+                        }
+                    )
+            except ValueError:
+                pass
+
     return {
         "db_path": str(db_path),
         "db_size_bytes": db_size,
@@ -272,4 +309,13 @@ async def get_system_diagnostics(request: Request) -> dict[str, Any]:
         "interactive_desktop": is_interactive_desktop(),
         "desktop_name": get_current_desktop_name(),
         "colab_relay_mounted": colab_relay_mounted,
+        "legacy_colab_routes_deprecated": True,
+        "session_keepalive": {
+            "proactive_refresh_hours": int(settings.get("proactive_refresh_hours") or 4),
+            "heartbeat_token_configured": bool((settings.get("cookie_heartbeat_token") or "").strip()),
+            "ch1_ok_count": ch1_ok,
+            "ch2_ok_count": ch2_ok,
+            "ch2_expired_count": ch2_expired,
+        },
+        "expiring_soon_accounts": expiring_soon,
     }

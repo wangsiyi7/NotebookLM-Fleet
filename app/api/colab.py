@@ -26,7 +26,7 @@ from ..core.colab_bridge import (
 from ..core.win_runtime import detect_google_drive_mounts
 from ..db import fetch_one, get_settings_map, set_settings_map
 
-router = APIRouter(prefix="/api/colab", tags=["colab"])
+router = APIRouter(prefix="/api/colab", tags=["colab-legacy"], deprecated=True)
 
 
 class ColabDefaultsUpdateRequest(BaseModel):

@@ -1374,6 +1374,155 @@ def test_security_export_settings_validation_pruning_and_diagnostics(
         assert len(diag["table_counts"]) == 10
         from app.main import _create_colab_relay_router
         assert diag["colab_relay_mounted"] is (_create_colab_relay_router is not None)
+        assert diag["legacy_colab_routes_deprecated"] is True
+        assert "session_keepalive" in diag
+        assert "expiring_soon_accounts" in diag
+
+
+def test_session_keepalive_cookie_ranking_heartbeat_and_403_retry(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date, timedelta
+    from app.adapters import browser_takeover, nlm_py_adapter
+    from app.core import quota_poller
+    from app.db import execute
+
+    # 1. Cookie session validator rejects login-wall / missing OSID cookies
+    anon_cookies = [{"name": "NID", "value": "x", "domain": ".google.com"}]
+    valid_cookies = [
+        {"name": "SID", "value": "sid_val", "domain": ".google.com", "path": "/"},
+        {"name": "__Secure-1PSID", "value": "psid_val", "domain": ".google.com", "path": "/"},
+        {"name": "__Secure-1PSIDTS", "value": "ts_val", "domain": ".google.com", "path": "/"},
+        {"name": "OSID", "value": "osid_val", "domain": "notebook.google.com", "path": "/"},
+        {"name": "LSID", "value": "lsid_val", "domain": "accounts.google.com", "path": "/"},
+    ]
+    assert browser_takeover._cookies_have_valid_session(anon_cookies) is False
+    assert (
+        browser_takeover._cookies_have_valid_session(
+            valid_cookies, final_url="https://accounts.google.com/v3/signin"
+        )
+        is False
+    )
+    assert (
+        browser_takeover._cookies_have_valid_session(
+            valid_cookies, final_url="https://notebook.google.com/"
+        )
+        is True
+    )
+
+    # 2. silent_refresh_cookies_from_profile prioritizes larger Cookie DB (e.g., 40KB Edge > 20KB empty Chrome)
+    prof_base = isolated_env["data"] / "rank_prof"
+    chrome_cookies = prof_base / "Default" / "Network" / "Cookies"
+    edge_cookies = prof_base.parent / "rank_prof_edge" / "Default" / "Network" / "Cookies"
+    chrome_cookies.parent.mkdir(parents=True, exist_ok=True)
+    edge_cookies.parent.mkdir(parents=True, exist_ok=True)
+    chrome_cookies.write_bytes(b"0" * 20480)
+    edge_cookies.write_bytes(b"1" * 40960)
+
+    probed_order: list[str] = []
+
+    async def fake_probe(browser_name: str, active_profile: Path, clean_url: str, wait_seconds: float):
+        probed_order.append(browser_name)
+        if browser_name == "edge":
+            return {"refreshed": True, "cookies": valid_cookies, "source": "headless_edge", "final_url": clean_url}
+        return {"refreshed": False, "cookies": [], "reason": "not_signed_in_or_missing_osid"}
+
+    monkeypatch.setattr(browser_takeover, "_probe_single_headless_profile", fake_probe)
+    res_rank = asyncio.run(browser_takeover.silent_refresh_cookies_from_profile(prof_base))
+    assert res_rank["refreshed"] is True
+    assert probed_order == ["edge"]
+
+    # 3. Proactive keepalive & authuser preservation & failure cooldown
+    quota_poller._last_refresh_failure_ts.clear()
+    imported_calls: list[dict[str, Any]] = []
+
+    class FakeAdapter:
+        def check_local_auth(self, prof: str):
+            return {"exists": True, "status": "ok", "has_lsid": True, "has_osid": True}
+
+        async def poll_account_usage(self, prof: str):
+            return {"auth_status": "ok", "status": "ready", "five_hour_remaining_pct": 95.0, "actions": []}
+
+        def get_storage_age_hours(self, prof: str):
+            return 6.5  # Exceeds default proactive_refresh_hours=4
+
+        def get_saved_authuser(self, prof: str):
+            return 2
+
+        def import_cookies_into_profile(self, prof: str, cookies: list[dict[str, Any]], **kwargs: Any):
+            imported_calls.append({"prof": prof, "authuser": kwargs.get("authuser"), "count": len(cookies)})
+            return {"saved": True, "cookie_count": len(cookies)}
+
+    with TestClient(app) as client:
+        soon_exp = (date.today() + timedelta(days=10)).isoformat()
+
+        async def _prep() -> int:
+            aid = await execute(
+                """
+                INSERT INTO accounts (alias, email, tier, nlm_profile, chrome_profile_dir, expire_date, nlm_auth_status)
+                VALUES ('hb-ultra', 'hb@example.com', 'ultra', 'hb-ultra', ?, ?, 'expired')
+                """,
+                (str(prof_base), soon_exp),
+            )
+            return aid
+
+        acct_id = asyncio.run(_prep())
+        poll_res = asyncio.run(quota_poller.poll_one_account(acct_id, adapter=FakeAdapter()))
+        assert poll_res["session_refreshed"] is True
+        assert imported_calls and imported_calls[0]["authuser"] == 2
+
+        # 4. Localhost MV3 heartbeat-config & cookie-heartbeat endpoint security + redaction
+        r_cfg = client.get("/api/accounts/heartbeat-config")
+        assert r_cfg.status_code == 200
+        token = r_cfg.json()["token"]
+        assert len(token) >= 24
+
+        # Settings & Export must redact cookie_heartbeat_token and block overwriting it via PUT /api/settings
+        assert client.get("/api/settings").json()["settings"]["cookie_heartbeat_token"] == "<REDACTED>"
+        assert client.get("/api/export/json").json()["settings"]["cookie_heartbeat_token"] == "<REDACTED>"
+        client.put("/api/settings", json={"updates": {"cookie_heartbeat_token": "evil", "proactive_refresh_hours": "99"}})
+        assert client.get("/api/accounts/heartbeat-config").json()["token"] == token
+        assert client.get("/api/settings").json()["settings"]["proactive_refresh_hours"] == "24"
+
+        # Invalid token -> 401; missing OSID -> 422; valid payload -> 200
+        assert (
+            client.post(
+                "/api/accounts/cookie-heartbeat",
+                headers={"X-Fleet-Heartbeat-Token": "wrong"},
+                json={"email": "hb@example.com", "cookies": valid_cookies},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/accounts/cookie-heartbeat",
+                headers={"X-Fleet-Heartbeat-Token": token},
+                json={"email": "hb@example.com", "cookies": anon_cookies},
+            ).status_code
+            == 422
+        )
+
+        saved_hb: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            nlm_py_adapter,
+            "import_cookies_into_profile",
+            lambda prof, cookies, **kw: (saved_hb.append(kw) or {"saved": True, "cookie_count": len(cookies), "has_lsid": True, "has_osid": True}),
+        )
+        r_hb = client.post(
+            "/api/accounts/cookie-heartbeat",
+            headers={"X-Fleet-Heartbeat-Token": token},
+            json={"email": "hb@example.com", "authuser": 1, "cookies": valid_cookies},
+        )
+        assert r_hb.status_code == 200
+        assert r_hb.json()["ok"] is True
+        assert saved_hb and saved_hb[0]["authuser"] == 1
+
+        # 5. Diagnostics early-warning radar catches accounts expiring within 30 days
+        diag = client.get("/api/system/diagnostics").json()
+        assert any(a["alias"] == "hb-ultra" and a["days_left"] <= 10 for a in diag["expiring_soon_accounts"])
+        assert diag["session_keepalive"]["heartbeat_token_configured"] is True
+
 
 
 

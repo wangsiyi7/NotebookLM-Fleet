@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,12 +24,37 @@ from .drive_hub import backup_sqlite_to_drive
 
 logger = logging.getLogger(__name__)
 
+# Prevent headless browser thrashing when an account has no signed-in browser profile.
+_REFRESH_FAILURE_COOLDOWN_SEC = 3600.0
+_last_refresh_failure_ts: dict[int, float] = {}
+
+
+def clear_refresh_cooldown(account_id: int) -> None:
+    """Reset the silent-refresh failure backoff after manual login or extension heartbeat."""
+    _last_refresh_failure_ts.pop(int(account_id), None)
+
+
+def _in_refresh_cooldown(account_id: int) -> bool:
+    last_fail = _last_refresh_failure_ts.get(int(account_id))
+    if last_fail is None:
+        return False
+    return (time.monotonic() - last_fail) < _REFRESH_FAILURE_COOLDOWN_SEC
+
 
 async def _try_self_heal_session(
     acct: dict[str, Any],
     adapter: Any,
+    *,
+    force: bool = False,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Attempt silent cookie refresh via this account's persistent Chrome/Edge profile."""
+    """Attempt silent cookie refresh via this account's persistent Chrome/Edge profile.
+
+    Preserves the account's existing ``authuser`` slot and respects a failure backoff
+    window so unlogged profiles do not spawn headless Chromium every poll cycle.
+    """
+    acct_id = int(acct.get("id") or 0)
+    if not force and acct_id and _in_refresh_cooldown(acct_id):
+        return False, None
     profile_dir = (acct.get("chrome_profile_dir") or "").strip()
     if not profile_dir or not hasattr(adapter, "import_cookies_into_profile"):
         return False, None
@@ -40,18 +66,40 @@ async def _try_self_heal_session(
         )
         cookies = refreshed.get("cookies") or []
         if not refreshed.get("refreshed") or not cookies:
+            if acct_id:
+                _last_refresh_failure_ts[acct_id] = time.monotonic()
             return False, None
+        saved_authuser = (
+            adapter.get_saved_authuser(acct["nlm_profile"])
+            if hasattr(adapter, "get_saved_authuser")
+            else 0
+        )
         saved = adapter.import_cookies_into_profile(
             acct["nlm_profile"],
             cookies,
             email=acct.get("email"),
-            authuser=0,
+            authuser=saved_authuser,
         )
-        logger.info("Silent session refresh succeeded for %s", acct.get("alias"))
+        if acct_id:
+            clear_refresh_cooldown(acct_id)
+        logger.info("Silent session refresh succeeded for %s (authuser=%s)", acct.get("alias"), saved_authuser)
         return True, saved
     except Exception as exc:  # noqa: BLE001
+        if acct_id:
+            _last_refresh_failure_ts[acct_id] = time.monotonic()
         logger.debug("Silent session refresh skipped/failed for %s: %s", acct.get("alias"), exc)
         return False, None
+
+
+async def try_self_heal_account_session(
+    acct: dict[str, Any],
+    adapter: Any = nlm_py_adapter,
+    *,
+    force: bool = True,
+) -> bool:
+    """Public helper for download-phase 401/403 retry or on-demand session keepalive."""
+    healed, _ = await _try_self_heal_session(acct, adapter, force=force)
+    return healed
 
 
 async def poll_one_account(
@@ -109,6 +157,18 @@ async def poll_one_account(
             session_refreshed = True
             usage = await adapter.poll_account_usage(acct["nlm_profile"])
             auth_status = usage.get("auth_status") or "error"
+    elif auth_status == "ok" and auto_refresh and hasattr(adapter, "get_storage_age_hours"):
+        # Proactive keepalive: refresh warm cookies before Google's __Secure-1PSIDTS window expires.
+        try:
+            settings_map = await get_settings_map(db_path=db_path)
+            max_age_h = max(1.0, float(settings_map.get("proactive_refresh_hours") or 4.0))
+        except (TypeError, ValueError):
+            max_age_h = 4.0
+        age_h = adapter.get_storage_age_hours(acct["nlm_profile"])
+        if age_h is not None and age_h >= max_age_h:
+            healed, _ = await _try_self_heal_session(acct, adapter)
+            if healed:
+                session_refreshed = True
 
     if auth_status == "ok":
         actions_json = json.dumps(usage.get("actions") or [], ensure_ascii=False)

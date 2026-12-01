@@ -55,6 +55,8 @@ def default_settings_map(settings: Settings | None = None) -> dict[str, str]:
         "supabase_enabled": "false",
         "supabase_url": "",
         "last_backup_at": "",
+        "proactive_refresh_hours": "4",
+        "cookie_heartbeat_token": "",
     }
 
 

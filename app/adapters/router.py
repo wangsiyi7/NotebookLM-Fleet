@@ -218,6 +218,11 @@ class CapabilityRouter:
         title_prefix: str = "",
         on_started: Any = None,
     ) -> tuple[dict[str, Any], str]:
+        async def _heal_on_download_403() -> bool:
+            from ..core.quota_poller import try_self_heal_account_session
+
+            return await try_self_heal_account_session(account, self.nlm, force=True)
+
         res = await self.nlm.generate_and_download(
             account["nlm_profile"],
             notebook_id,
@@ -228,5 +233,6 @@ class CapabilityRouter:
             later=later,
             title_prefix=title_prefix,
             on_started=on_started,
+            on_download_auth_error=_heal_on_download_403,
         )
         return res, "notebooklm_py"

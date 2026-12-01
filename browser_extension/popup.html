@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NotebookLM-Fleet Keepalive</title>
+  <style>
+    :root {
+      --bg: oklch(0.18 0.018 258);
+      --surface: oklch(0.23 0.020 258);
+      --elevated: oklch(0.28 0.022 258);
+      --border: color-mix(in oklch, oklch(0.88 0.02 255) 14%, transparent);
+      --text: oklch(0.94 0.012 255);
+      --muted: oklch(0.74 0.02 255);
+      --accent: oklch(0.72 0.16 245);
+      --ok: oklch(0.75 0.15 152);
+      --err: oklch(0.70 0.17 22);
+    }
+    * { box-sizing: border-box; }
+    body {
+      width: 340px;
+      margin: 0;
+      padding: 14px;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 10px;
+    }
+    h1 { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
+    .sub { font-size: 11px; color: var(--muted); margin: 0; }
+    label { display: block; font-size: 11px; color: var(--muted); margin: 8px 0 4px; }
+    input, select {
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      color: var(--text);
+      font-size: 12px;
+    }
+    .row { display: flex; gap: 8px; margin-top: 10px; }
+    button {
+      flex: 1;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      color: oklch(0.15 0.02 255);
+      border-color: transparent;
+    }
+    .status {
+      font-size: 12px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      word-break: break-word;
+    }
+    .status.ok { border-color: color-mix(in oklch, var(--ok) 45%, transparent); color: var(--ok); }
+    .status.err { border-color: color-mix(in oklch, var(--err) 45%, transparent); color: var(--err); }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>NotebookLM-Fleet 自动保活</h1>
+    <p class="sub">每 20 分钟向本机 127.0.0.1 静默同步当前浏览器新鲜会话</p>
+  </div>
+
+  <div class="card">
+    <label for="baseUrl">本机服务地址（仅限 127.0.0.1）</label>
+    <input id="baseUrl" type="text" value="http://127.0.0.1:8765">
+
+    <label for="email">对应账号邮箱（或 alias）</label>
+    <input id="email" type="text" placeholder="例如 your-account@gmail.com">
+
+    <label for="authuser">Google 槽位 authuser（单账号填 0）</label>
+    <input id="authuser" type="number" min="0" max="20" value="0">
+
+    <label for="token">配对 Token（点击下方按钮自动获取）</label>
+    <input id="token" type="password" placeholder="点「自动配对」读取本机 Token">
+
+    <div class="row">
+      <button id="pairBtn" type="button">自动配对</button>
+      <button id="saveSyncBtn" class="primary" type="button">保存并同步</button>
+    </div>
+  </div>
+
+  <div id="statusBox" class="status">尚未同步，请先点「自动配对」。</div>
+  <script src="popup.js"></script>
+</body>
+</html>
