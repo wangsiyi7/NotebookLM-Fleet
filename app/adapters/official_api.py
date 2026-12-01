@@ -286,46 +286,21 @@ def _load_and_refresh_token(alias: str, *, proxy: str | None = None) -> str:
     return creds.token
 
 
-def _format_http_error(resp: httpx.Response) -> str:
-    body = resp.text[:500]
-    hint = ""
-    if resp.status_code == 404:
-        hint = " | 提示：个人账号首次调用官方 API 前，需先在浏览器访问一次 https://notebooklm.google.com/"
-    elif resp.status_code == 403:
-        hint = " | 提示：请确认已在 Google Cloud 启用 notebook.googleapis.com，将邮箱加入 OAuth Test users，且账号为个人 Gmail（预览期暂不支持 Workspace）"
-    return f"Official API HTTP {resp.status_code}: {body}{hint}"
+from notebooklm_unified_api.channels import official_rest as _upstream_rest
+from notebooklm_unified_api.channels.official_rest import (
+    _format_http_error,
+    _normalize_notebook_path,
+    format_exception,
+    make_async_client,
+)
+from notebooklm_unified_api.config import GatewayConfig
 
 
-def format_exception(exc: Exception) -> str:
-    """Return a non-empty, user-friendly error message for HTTP/TLS transport exceptions."""
-    msg = str(exc).strip()
-    base = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
-    if isinstance(exc, httpx.TransportError):
-        return f"{base}（连接 notebook.googleapis.com 超时或中断，请检查代理/隧道状态后重试）"
-    return base
-
-
-def make_async_client(
-    timeout_sec: float = 20.0,
-    *,
-    transport: httpx.AsyncBaseTransport | None = None,
-    proxy: str | None = None,
-) -> httpx.AsyncClient:
-    """Build an httpx AsyncClient with explicit connect/read timeouts and optional proxy."""
-    kwargs: dict[str, Any] = {
-        "timeout": httpx.Timeout(
-            timeout_sec,
-            connect=min(15.0, timeout_sec),
-            read=timeout_sec,
-            write=timeout_sec,
-            pool=10.0,
-        ),
-        "transport": transport,
-    }
-    clean_proxy = (proxy or "").strip()
-    if clean_proxy and transport is None:
-        kwargs["proxy"] = clean_proxy
-    return httpx.AsyncClient(**kwargs)
+def _gateway_cfg(project_id: str = "", proxy: str | None = None) -> GatewayConfig:
+    return GatewayConfig(
+        project_id=(project_id or "").strip(),
+        proxy_url=(proxy or "").strip(),
+    )
 
 
 async def probe_rest_reachability(
@@ -334,41 +309,10 @@ async def probe_rest_reachability(
     proxy: str | None = None,
 ) -> dict[str, Any]:
     """Probe network/TLS reachability of https://notebook.googleapis.com/v1/notebooks."""
-    t0 = time.perf_counter()
-    last_exc: Exception | None = None
-    for attempt in range(2):
-        try:
-            async with make_async_client(15.0, transport=transport, proxy=proxy) as client:
-                resp = await client.get(f"{BASE_URL}/notebooks")
-            ms = round((time.perf_counter() - t0) * 1000, 1)
-            reachable = resp.status_code in (200, 401, 403)
-            return {
-                "reachable": reachable,
-                "status_code": resp.status_code,
-                "latency_ms": ms,
-                "endpoint": f"{BASE_URL}/notebooks",
-                "detail": "端点可达，按预期返回 401 鉴权要求" if resp.status_code == 401 else resp.text[:240],
-            }
-        except httpx.TransportError as exc:
-            last_exc = exc
-            if attempt == 0:
-                await asyncio.sleep(0.5)
-                continue
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "reachable": False,
-                "status_code": None,
-                "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-                "endpoint": f"{BASE_URL}/notebooks",
-                "detail": format_exception(exc),
-            }
-    return {
-        "reachable": False,
-        "status_code": None,
-        "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-        "endpoint": f"{BASE_URL}/notebooks",
-        "detail": format_exception(last_exc) if last_exc else "Unknown transport error",
-    }
+    return await _upstream_rest.probe_rest_reachability(
+        transport=transport,
+        proxy=proxy,
+    )
 
 
 async def _request(
@@ -387,35 +331,16 @@ async def _request(
     if not project_id.strip():
         raise ValueError("尚未配置 official_api_project_id")
     token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
-    url = f"{BASE_URL}/{path.lstrip('/')}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "x-goog-user-project": project_id.strip(),
-        "Content-Type": "application/json",
-    }
-
-    for attempt in range(max_retries + 1):
-        try:
-            async with make_async_client(30.0, transport=transport, proxy=proxy) as client:
-                resp = await client.request(method, url, headers=headers, json=json_body, params=params)
-        except httpx.TransportError as exc:
-            is_connect_only = isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError))
-            if (is_connect_only and attempt < 1) or (method.upper() == "GET" and attempt < min(max_retries, 2)):
-                await asyncio.sleep(0.5 * (attempt + 1))
-                continue
-            raise RuntimeError(format_exception(exc)) from exc
-        if resp.status_code == 429 and attempt < max_retries:
-            delay = (2**attempt) + random.uniform(0.05, 0.3)
-            await asyncio.sleep(delay)
-            continue
-        if resp.status_code >= 400:
-            raise RuntimeError(_format_http_error(resp))
-        return resp.json() if resp.content else {}
-    raise RuntimeError("Official API retries exhausted")
-
-
-def _normalize_notebook_path(notebook_name: str) -> str:
-    return notebook_name if notebook_name.startswith("notebooks/") else f"notebooks/{notebook_name}"
+    return await _upstream_rest._request(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        method,
+        path,
+        json_body=json_body,
+        params=params,
+        max_retries=max_retries,
+        transport=transport,
+        access_token=token,
+    )
 
 
 async def list_notebooks(
@@ -430,44 +355,22 @@ async def list_notebooks(
     access_token: str | None = None,
     proxy: str | None = None,
 ) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    cur_token = page_token
-    max_pages = 10 if fetch_all else 1
-    for _ in range(max_pages):
-        params: dict[str, Any] = {"pageSize": min(max(1, page_size), 100)}
-        if filter_expr:
-            params["filter"] = filter_expr
-        if cur_token:
-            params["pageToken"] = cur_token
-
-        data = await _request(
-            alias,
-            project_id,
-            "GET",
-            "notebooks",
-            params=params,
-            transport=transport,
-            access_token=access_token,
-            proxy=proxy,
-        )
-        items = data.get("notebooks") or []
-        for nb in items:
-            name = nb.get("name", "")
-            nb_id = name.split("/")[-1] if "/" in name else name
-            result.append(
-                {
-                    "id": nb_id,
-                    "resource_name": name,
-                    "title": nb.get("displayName") or nb.get("display_name") or nb_id,
-                    "create_time": nb.get("createTime"),
-                    "is_owner": True,
-                    "role": "owner",
-                }
-            )
-        cur_token = data.get("nextPageToken")
-        if not fetch_all or not cur_token:
-            break
-    return result
+    if not project_id.strip():
+        raise ValueError("尚未配置 official_api_project_id")
+    token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
+    items = await _upstream_rest.list_notebooks(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        filter_expr=filter_expr,
+        page_size=page_size,
+        page_token=page_token,
+        fetch_all=fetch_all,
+        transport=transport,
+        access_token=token,
+    )
+    for nb in items:
+        nb.setdefault("is_owner", True)
+        nb.setdefault("role", "owner")
+    return items
 
 
 async def get_notebook(
@@ -479,9 +382,14 @@ async def get_notebook(
     access_token: str | None = None,
     proxy: str | None = None,
 ) -> dict[str, Any]:
-    path = _normalize_notebook_path(notebook_name)
-    return await _request(
-        alias, project_id, "GET", path, transport=transport, access_token=access_token, proxy=proxy
+    if not project_id.strip():
+        raise ValueError("尚未配置 official_api_project_id")
+    token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
+    return await _upstream_rest.get_notebook(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        notebook_name,
+        transport=transport,
+        access_token=token,
     )
 
 
@@ -494,24 +402,15 @@ async def create_notebook(
     access_token: str | None = None,
     proxy: str | None = None,
 ) -> dict[str, Any]:
-    data = await _request(
-        alias,
-        project_id,
-        "POST",
-        "notebooks",
-        json_body={"displayName": display_name[:500]},
+    if not project_id.strip():
+        raise ValueError("尚未配置 official_api_project_id")
+    token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
+    return await _upstream_rest.create_notebook(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        display_name,
         transport=transport,
-        access_token=access_token,
-        proxy=proxy,
+        access_token=token,
     )
-    name = data.get("name", "")
-    nb_id = name.split("/")[-1] if "/" in name else name
-    return {
-        "id": nb_id,
-        "resource_name": name,
-        "title": data.get("displayName") or data.get("display_name") or display_name,
-        "create_time": data.get("createTime"),
-    }
 
 
 async def update_notebook(
@@ -524,17 +423,15 @@ async def update_notebook(
     access_token: str | None = None,
     proxy: str | None = None,
 ) -> dict[str, Any]:
-    path = _normalize_notebook_path(notebook_name)
-    return await _request(
-        alias,
-        project_id,
-        "PATCH",
-        path,
-        params={"updateMask": "display_name"},
-        json_body={"name": path, "displayName": display_name[:500]},
+    if not project_id.strip():
+        raise ValueError("尚未配置 official_api_project_id")
+    token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
+    return await _upstream_rest.update_notebook(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        notebook_name,
+        display_name,
         transport=transport,
-        access_token=access_token,
-        proxy=proxy,
+        access_token=token,
     )
 
 
@@ -548,18 +445,16 @@ async def list_sources(
     access_token: str | None = None,
     proxy: str | None = None,
 ) -> list[dict[str, Any]]:
-    path = _normalize_notebook_path(notebook_name)
-    data = await _request(
-        alias,
-        project_id,
-        "GET",
-        f"{path}/sources",
-        params={"pageSize": min(max(1, page_size), 100)},
+    if not project_id.strip():
+        raise ValueError("尚未配置 official_api_project_id")
+    token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
+    return await _upstream_rest.list_sources(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        notebook_name,
+        page_size=page_size,
         transport=transport,
-        access_token=access_token,
-        proxy=proxy,
+        access_token=token,
     )
-    return data.get("sources") or []
 
 
 async def get_source(
@@ -571,14 +466,14 @@ async def get_source(
     access_token: str | None = None,
     proxy: str | None = None,
 ) -> dict[str, Any]:
-    return await _request(
-        alias,
-        project_id,
-        "GET",
-        source_name.lstrip("/"),
+    if not project_id.strip():
+        raise ValueError("尚未配置 official_api_project_id")
+    token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
+    return await _upstream_rest.get_source(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        source_name,
         transport=transport,
-        access_token=access_token,
-        proxy=proxy,
+        access_token=token,
     )
 
 
@@ -593,19 +488,16 @@ async def create_source_url(
     access_token: str | None = None,
     proxy: str | None = None,
 ) -> dict[str, Any]:
-    path = _normalize_notebook_path(notebook_name)
-    payload: dict[str, Any] = {"webContent": {"url": url}}
-    if display_name:
-        payload["displayName"] = display_name[:500]
-    return await _request(
-        alias,
-        project_id,
-        "POST",
-        f"{path}/sources",
-        json_body=payload,
+    if not project_id.strip():
+        raise ValueError("尚未配置 official_api_project_id")
+    token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
+    return await _upstream_rest.create_source_url(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        notebook_name,
+        url,
+        display_name=display_name,
         transport=transport,
-        access_token=access_token,
-        proxy=proxy,
+        access_token=token,
     )
 
 
@@ -621,22 +513,17 @@ async def create_source_text(
     access_token: str | None = None,
     proxy: str | None = None,
 ) -> dict[str, Any]:
-    path = _normalize_notebook_path(notebook_name)
-    safe_mime = "text/markdown" if mime_type == "text/markdown" else "text/plain"
-    payload = {
-        "displayName": (title or "Note")[:500],
-        "mimeType": safe_mime,
-        "textContent": {"content": text},
-    }
-    return await _request(
-        alias,
-        project_id,
-        "POST",
-        f"{path}/sources",
-        json_body=payload,
+    if not project_id.strip():
+        raise ValueError("尚未配置 official_api_project_id")
+    token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
+    return await _upstream_rest.create_source_text(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        notebook_name,
+        title,
+        text,
+        mime_type=mime_type,
         transport=transport,
-        access_token=access_token,
-        proxy=proxy,
+        access_token=token,
     )
 
 
@@ -655,32 +542,16 @@ async def upload_source_file(
     """Upload a local binary/text file (<= 200 MiB) via the official /upload/v1 endpoint."""
     if not project_id.strip():
         raise ValueError("尚未配置 official_api_project_id")
-    src = Path(file_path)
-    if not await asyncio.to_thread(src.exists) or not await asyncio.to_thread(src.is_file):
-        raise FileNotFoundError(f"文件不存在: {src}")
-    size = (await asyncio.to_thread(src.stat)).st_size
-    if size > 200 * 1024 * 1024:
-        raise ValueError("单个文件超过官方 REST API 200 MiB 上传上限")
-
     token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
-    parent = _normalize_notebook_path(notebook_name)
-    label = (display_name or src.name)[:500]
-    guessed_mime = mime_type or mimetypes.guess_type(src.name)[0] or "application/octet-stream"
-    url = f"{UPLOAD_BASE_URL}/{parent}/sources:upload?uploadType=media&source.displayName={quote(label)}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "x-goog-user-project": project_id.strip(),
-        "Content-Type": guessed_mime,
-    }
-    raw_bytes = await asyncio.to_thread(src.read_bytes)
-    try:
-        async with make_async_client(120.0, transport=transport, proxy=proxy) as client:
-            resp = await client.post(url, headers=headers, content=raw_bytes)
-    except httpx.TransportError as exc:
-        raise RuntimeError(format_exception(exc)) from exc
-    if resp.status_code >= 400:
-        raise RuntimeError(_format_http_error(resp))
-    return resp.json() if resp.content else {}
+    return await _upstream_rest.upload_source_file(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        notebook_name,
+        file_path,
+        display_name=display_name,
+        mime_type=mime_type,
+        transport=transport,
+        access_token=token,
+    )
 
 
 async def wait_source_active(
@@ -695,15 +566,14 @@ async def wait_source_active(
     proxy: str | None = None,
 ) -> dict[str, Any]:
     """Poll get_source until state reaches ACTIVE or FAILED."""
-    deadline = time.monotonic() + timeout_sec
-    latest: dict[str, Any] = {}
-    while True:
-        latest = await get_source(
-            alias, project_id, source_name, transport=transport, access_token=access_token, proxy=proxy
-        )
-        state = str(latest.get("state") or "")
-        if state in ("ACTIVE", "FAILED"):
-            return latest
-        if time.monotonic() >= deadline:
-            return latest
-        await asyncio.sleep(poll_interval)
+    if not project_id.strip():
+        raise ValueError("尚未配置 official_api_project_id")
+    token = access_token or await asyncio.to_thread(_load_and_refresh_token, alias, proxy=proxy)
+    return await _upstream_rest.wait_source_active(
+        _gateway_cfg(project_id=project_id, proxy=proxy),
+        source_name,
+        timeout_sec=timeout_sec,
+        poll_interval=poll_interval,
+        transport=transport,
+        access_token=token,
+    )

@@ -313,6 +313,8 @@ async def get_system_diagnostics(request: Request) -> dict[str, Any]:
         "session_keepalive": {
             "proactive_refresh_hours": int(settings.get("proactive_refresh_hours") or 4),
             "heartbeat_token_configured": bool((settings.get("cookie_heartbeat_token") or "").strip()),
+            "last_cookie_heartbeat_at": (settings.get("last_cookie_heartbeat_at") or "").strip() or None,
+            "last_cookie_heartbeat_alias": (settings.get("last_cookie_heartbeat_alias") or "").strip() or None,
             "ch1_ok_count": ch1_ok,
             "ch2_ok_count": ch2_ok,
             "ch2_expired_count": ch2_expired,

@@ -115,330 +115,16 @@ def _build_transfer_script(
         ),
         ensure_ascii=False,
     )
-    return f'''# NotebookLM-Fleet · Google Colab Ultra Cloud Relay (Zero Local Bandwidth / Zero VPN)
-import asyncio
-import base64
-import fnmatch
-import hashlib
-import json
-import os
-import posixpath
-import re
-import shutil
-import time
-from collections import deque
-from datetime import datetime, timezone
-from pathlib import Path
-from urllib.parse import quote
+    from colab_cloud_relay.notebook_builder import get_baidu_engine_core_source
 
-import httpx
+    core_engine_src = get_baidu_engine_core_source()
+    return (
+        "# NotebookLM-Fleet · Google Colab Ultra Cloud Relay (Zero Local Bandwidth / Zero VPN)\n"
+        "# Canonical Baidu SVIP10 engine sourced from colab_cloud_relay.notebook_builder\n"
+        + core_engine_src
+        + f'''
 
 CONFIG = json.loads({cfg_literal})
-
-WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-PCS_UA = "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;PC;PC-Windows"
-SLICE_SIZE = 4 * 1024 * 1024
-PARALLEL_THRESHOLD = 32 * 1024 * 1024
-RANGE_CHUNK = 8 * 1024 * 1024
-
-
-def norm_pan(p: str) -> str:
-    p = (p or "/").strip().replace("\\\\", "/")
-    if not p.startswith("/"):
-        p = "/" + p
-    res = posixpath.normpath(p)
-    return res if res.startswith("/") else "/" + res
-
-
-def safe_seg(name: str) -> str:
-    cleaned = re.sub(r'[<>:"/\\\\|?*\\x00-\\x1f]+', "_", (name or "").strip()).strip(" .")
-    return cleaned or "_"
-
-
-def is_excluded(name: str, full_path: str = "") -> bool:
-    patterns = CONFIG.get("exclude_patterns") or []
-    for pat in patterns:
-        if fnmatch.fnmatch(name, pat) or (full_path and fnmatch.fnmatch(full_path, pat)):
-            return True
-    return False
-
-
-def baidu_sign2(sign3: str, sign1: str) -> str:
-    if not sign3 or not sign1:
-        return ""
-    a = list(range(256))
-    p = [ord(sign3[i % len(sign3)]) for i in range(256)]
-    u = 0
-    for i in range(256):
-        u = (u + a[i] + p[i]) % 256
-        a[i], a[u] = a[u], a[i]
-    i = u = 0
-    out = bytearray()
-    for ch in sign1:
-        i = (i + 1) % 256
-        u = (u + a[i]) % 256
-        a[i], a[u] = a[u], a[i]
-        out.append((ord(ch) ^ a[(a[i] + a[u]) % 256]) & 0xFF)
-    return base64.b64encode(bytes(out)).decode("ascii")
-
-
-def parse_cookies(raw: str) -> dict[str, str]:
-    text = (raw or "").strip()
-    if "=" not in text:
-        return {{"BDUSS": text}}
-    jar = {{}}
-    for part in text.split(";"):
-        if "=" not in part:
-            continue
-        k, v = part.strip().split("=", 1)
-        if k.strip():
-            jar[k.strip()] = v.strip().strip('"').strip("'")
-    return jar
-
-
-class ColabBaiduClient:
-    def __init__(self, cookie_header: str) -> None:
-        self.cookie_str = "; ".join(f"{{k}}={{v}}" for k, v in parse_cookies(cookie_header).items() if v)
-        if "BDUSS=" not in self.cookie_str:
-            raise RuntimeError("BAIDU_COOKIE 缺少 BDUSS，请从 NotebookLM-Fleet 复制最新 Cookie。")
-        self.bdstoken = ""
-        self.client = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=30.0, read=600.0, write=300.0, pool=30.0),
-            follow_redirects=True,
-            limits=httpx.Limits(max_connections=24, max_keepalive_connections=12),
-        )
-
-    def web_hdrs(self) -> dict[str, str]:
-        return {{"User-Agent": WEB_UA, "Referer": "https://pan.baidu.com/disk/main", "Cookie": self.cookie_str}}
-
-    def pcs_hdrs(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        h = {{"User-Agent": PCS_UA, "Referer": "https://pan.baidu.com/disk/main", "Cookie": self.cookie_str}}
-        if extra:
-            h.update(extra)
-        return h
-
-    async def req_json(self, method: str, url: str, *, params=None, data=None) -> dict:
-        for attempt in range(4):
-            try:
-                r = await self.client.request(method, url, params=params, data=data, headers=self.web_hdrs())
-                r.raise_for_status()
-                d = r.json()
-                errno = d.get("errno")
-                if errno not in (None, 0):
-                    raise RuntimeError(f"Baidu errno={{errno}}: {{d}}")
-                return d
-            except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
-                if attempt == 3:
-                    raise
-                await asyncio.sleep(0.8 * (2 ** attempt))
-        raise RuntimeError("Unreachable")
-
-    async def init_user(self) -> dict:
-        tpl = await self.req_json(
-            "GET",
-            "https://pan.baidu.com/api/gettemplatevariable",
-            params={{"fields": json.dumps(["bdstoken", "sign1", "sign3", "timestamp", "username"]), "channel": "chunlei", "web": 1, "app_id": 250528}},
-        )
-        res = tpl.get("result") or {{}}
-        self.bdstoken = str(res.get("bdstoken") or "")
-        return res
-
-    async def list_dir(self, path: str) -> list[dict]:
-        norm = norm_pan(path)
-        items = []
-        start = 0
-        while True:
-            d = await self.req_json(
-                "GET",
-                "https://pan.baidu.com/api/list",
-                params={{"dir": norm, "order": "name", "start": start, "limit": 500, "web": 1, "channel": "chunlei", "app_id": 250528}},
-            )
-            batch = d.get("list") or []
-            items.extend(batch)
-            if len(batch) < 500:
-                break
-            start += len(batch)
-        return items
-
-    async def iter_files(self, src_path: str):
-        norm = norm_pan(src_path)
-        if norm != "/":
-            parent_items = await self.list_dir(posixpath.dirname(norm))
-            hit = next((x for x in parent_items if norm_pan(x.get("path", "")) == norm), None)
-            if not hit:
-                raise RuntimeError(f"百度路径不存在: {{norm}}")
-            if not int(hit.get("isdir", 0)):
-                yield hit
-                return
-        q = deque([norm])
-        while q:
-            cur = q.popleft()
-            for it in await self.list_dir(cur):
-                if int(it.get("isdir", 0)):
-                    q.append(norm_pan(it["path"]))
-                else:
-                    yield it
-
-    async def resolve_urls(self, rpath: str, fs_id: int) -> list[str]:
-        urls = []
-        try:
-            res = await self.init_user()
-            sign = baidu_sign2(str(res.get("sign3") or ""), str(res.get("sign1") or ""))
-            ts = str(res.get("timestamp") or "")
-            if sign and ts:
-                dl = await self.req_json(
-                    "GET",
-                    "https://pan.baidu.com/api/download",
-                    params={{"sign": sign, "timestamp": ts, "fidlist": json.dumps([int(fs_id)]), "type": "dlink", "channel": "chunlei", "web": 1, "app_id": 250528}},
-                )
-                for e in dl.get("dlink") or []:
-                    if e.get("dlink"):
-                        urls.append(e["dlink"])
-        except Exception:
-            pass
-        try:
-            r = await self.client.get(
-                "https://d.pcs.baidu.com/rest/2.0/pcs/file",
-                params={{"method": "locatedownload", "app_id": 250528, "ver": "4.0", "path": rpath}},
-                headers=self.pcs_hdrs(),
-            )
-            if r.status_code == 200:
-                for e in r.json().get("urls") or []:
-                    if e.get("url"):
-                        urls.append(e["url"])
-        except Exception:
-            pass
-        urls.append(f"https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&app_id=250528&path={{quote(rpath, safe='/')}}")
-        return list(dict.fromkeys(urls))
-
-    async def download_to_drive(self, item: dict, dest: Path, parallel_ranges: int) -> int:
-        rpath = norm_pan(item["path"])
-        fs_id = int(item.get("fs_id") or 0)
-        size = int(item.get("size") or 0)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        part = dest.with_name(dest.name + ".bdpart")
-        urls = await self.resolve_urls(rpath, fs_id)
-        last_err = None
-        for u in urls:
-            try:
-                if size >= PARALLEL_THRESHOLD and not part.exists():
-                    probe = await self.client.get(u, headers=self.pcs_hdrs({{"Range": "bytes=0-0"}}))
-                    if probe.status_code == 206:
-                        with part.open("wb") as fh:
-                            fh.seek(size - 1)
-                            fh.write(b"\\x00")
-                        ranges = [(off, min(size - 1, off + RANGE_CHUNK - 1)) for off in range(0, size, RANGE_CHUNK)]
-                        sem = asyncio.Semaphore(parallel_ranges)
-                        wlock = asyncio.Lock()
-
-                        async def _one(s_b: int, e_b: int) -> None:
-                            async with sem:
-                                resp = await self.client.get(u, headers=self.pcs_hdrs({{"Range": f"bytes={{s_b}}-{{e_b}}"}}))
-                                if resp.status_code not in (200, 206):
-                                    raise RuntimeError(f"HTTP {{resp.status_code}}")
-                                async with wlock:
-                                    with part.open("r+b") as fh:
-                                        fh.seek(s_b)
-                                        fh.write(resp.content)
-
-                        await asyncio.gather(*(_one(s_b, e_b) for s_b, e_b in ranges))
-                        if part.stat().st_size == size:
-                            part.replace(dest)
-                            return size
-
-                existing = part.stat().st_size if part.exists() else 0
-                hdrs = self.pcs_hdrs({{"Range": f"bytes={{existing}}-"}} if existing > 0 else None)
-                async with self.client.stream("GET", u, headers=hdrs) as resp:
-                    if resp.status_code == 416 and existing > 0:
-                        part.replace(dest)
-                        return dest.stat().st_size
-                    if resp.status_code not in (200, 206):
-                        raise RuntimeError(f"HTTP {{resp.status_code}}")
-                    mode = "ab" if resp.status_code == 206 else "wb"
-                    with part.open(mode) as fh:
-                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
-                            if chunk:
-                                fh.write(chunk)
-                if size == 0 or part.stat().st_size == size:
-                    part.replace(dest)
-                    return dest.stat().st_size
-            except Exception as exc:
-                last_err = exc
-        raise RuntimeError(f"全部下载通道失败 ({{rpath}}): {{last_err}}")
-
-    async def mkdir_pan(self, remote_dir: str) -> None:
-        norm = norm_pan(remote_dir)
-        if norm == "/":
-            return
-        if not self.bdstoken:
-            await self.init_user()
-        parts = [p for p in norm.strip("/").split("/") if p]
-        cur = ""
-        for p in parts:
-            cur = f"{{cur}}/{{p}}"
-            try:
-                await self.req_json(
-                    "POST",
-                    "https://pan.baidu.com/api/create",
-                    params={{"a": "commit", "channel": "chunlei", "web": 1, "app_id": 250528, "bdstoken": self.bdstoken}},
-                    data={{"path": cur, "isdir": 1, "block_list": "[]"}},
-                )
-            except RuntimeError as exc:
-                if "errno=-8" not in str(exc):
-                    raise
-
-    async def upload_from_drive(self, src: Path, remote_path: str) -> int:
-        norm = norm_pan(remote_path)
-        size = src.stat().st_size
-        if size <= PARALLEL_THRESHOLD:
-            with src.open("rb") as fh:
-                r = await self.client.post(
-                    "https://d.pcs.baidu.com/rest/2.0/pcs/file",
-                    params={{"method": "upload", "app_id": 250528, "path": norm, "ondup": "overwrite"}},
-                    headers=self.pcs_hdrs(),
-                    files={{"file": (src.name, fh, "application/octet-stream")}},
-                )
-            r.raise_for_status()
-            return size
-
-        if not self.bdstoken:
-            await self.init_user()
-        blocks = []
-        with src.open("rb") as fh:
-            while True:
-                buf = fh.read(SLICE_SIZE)
-                if not buf:
-                    break
-                blocks.append(hashlib.md5(buf).hexdigest())
-        bjson = json.dumps(blocks or [hashlib.md5(b"").hexdigest()])
-        pre = await self.req_json(
-            "POST",
-            "https://pan.baidu.com/api/precreate",
-            params={{"channel": "chunlei", "web": 1, "app_id": 250528, "bdstoken": self.bdstoken}},
-            data={{"path": norm, "size": str(size), "isdir": "0", "autoinit": "1", "rtype": "3", "block_list": bjson}},
-        )
-        if int(pre.get("return_type") or 0) == 2:
-            return size
-        uid = pre["uploadid"]
-        for i in range(len(blocks)):
-            with src.open("rb") as fh:
-                fh.seek(i * SLICE_SIZE)
-                chunk = fh.read(SLICE_SIZE)
-            r = await self.client.post(
-                "https://d.pcs.baidu.com/rest/2.0/pcs/superfile2",
-                params={{"method": "upload", "type": "tmpfile", "app_id": 250528, "path": norm, "uploadid": uid, "partseq": i}},
-                headers=self.pcs_hdrs(),
-                files={{"file": (f"p{{i}}", chunk, "application/octet-stream")}},
-            )
-            r.raise_for_status()
-        await self.req_json(
-            "POST",
-            "https://pan.baidu.com/api/create",
-            params={{"channel": "chunlei", "web": 1, "app_id": 250528, "bdstoken": self.bdstoken}},
-            data={{"path": norm, "size": str(size), "isdir": "0", "uploadid": uid, "block_list": bjson, "rtype": "3"}},
-        )
-        return size
-
 
 def write_receipt(stats: dict, drive_root: Path, dest_root: Path | None = None) -> None:
     payload = {{
@@ -538,7 +224,7 @@ async def run_colab_sync(cookie_header: str, drive_root: Path = Path("/content/d
                         break
                     ipath = norm_pan(item["path"])
                     fname = item.get("server_filename") or posixpath.basename(ipath)
-                    if is_excluded(fname, ipath):
+                    if is_excluded(fname, ipath, CONFIG.get("exclude_patterns") or []):
                         stats["skipped"] += 1
                         continue
                     if not CONFIG["preserve_tree"] or ipath == nsrc:
@@ -563,7 +249,7 @@ async def run_colab_sync(cookie_header: str, drive_root: Path = Path("/content/d
                     continue
                 files = [src_p] if src_p.is_file() else [p for p in src_p.rglob("*") if p.is_file()]
                 for fp in files:
-                    if is_excluded(fp.name, fp.as_posix()):
+                    if is_excluded(fp.name, fp.as_posix(), CONFIG.get("exclude_patterns") or []):
                         stats["skipped"] += 1
                         continue
                     rel_part = fp.name if not CONFIG["preserve_tree"] or src_p.is_file() else f"{{src_p.name}}/{{fp.relative_to(src_p).as_posix()}}"
@@ -616,6 +302,7 @@ async def run_colab_sync(cookie_header: str, drive_root: Path = Path("/content/d
             print(f"ℹ️ 跳过自动切断 ({{exc}})")
     return stats
 '''
+    )
 
 
 def generate_colab_notebook(

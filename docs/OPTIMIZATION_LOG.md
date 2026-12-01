@@ -4,6 +4,28 @@
 
 ---
 
+## [2026-12-01 19:44:26 +08:00] 批次 03 · 三阶段路线图闭环（免手动双守护 + 架构减法 -3,069 行 + 协议层收敛与上游补丁）
+
+### 精确改动台账
+
+| 时间戳 (+08:00) | 阶段 / 仓库 | 改动文件 | 核心优化与净减量 |
+| :--- | :--- | :--- | :--- |
+| `2026-12-01 19:32:15` | **路线图建档** | `docs/EXECUTION_ROADMAP.md`（镜像至云盘 `07_推进路线与执行清单.md`） | 建立三阶段推进总控清单与量化验收看板 |
+| `2026-12-01 19:33:25` | **Stage 1 · Fleet** | `app/main.py`、`app/api/accounts.py`、`app/api/system.py` | 新增严格正则 `CORSMiddleware` 放行 `chrome-extension://*` 与本机回环；`lifespan()` 启动自动预置 `cookie_heartbeat_token`；心跳接口持久化 `last_cookie_heartbeat_at/alias` 至诊断探针；同时恢复 `app/api/accounts.py` 完整 621 行基底 |
+| `2026-12-01 19:34:32` | **Stage 1 · 常驻守护** | `scripts/ensure_fleet_daemon.ps1`、`scripts/install_autostart_task.ps1` | 实机注册并激活 `NotebookLM-Fleet-Daemon`（登录自启）+ `NotebookLM-Fleet-Watchdog`（每 15 分钟健康巡检自愈），双任务均运行于 `WinSta0\Default` |
+| `2026-12-01 19:36:24` | **Stage 2 · 架构减法** | `web/learn.html` → `docs/learn/index.html`、`app/main.py` | 将 2,335 行静态教学页移出运行时 `web/` 目录至 `docs/learn/index.html`，`GET /learn` 保持向后兼容 |
+| `2026-12-01 19:38:27` | **Stage 2 · Colab 去重** | `Colab-Cloud-Relay/notebook_builder.py`、`Fleet/app/core/colab_bridge.py` | 上游导出 `get_baidu_engine_core_source()`；`colab_bridge.py` 删除 **313 行**重复百度客户端代码（`1,138 → 825` 行） |
+| `2026-12-01 19:43:10` | **Stage 3 · 上游补丁** | `NotebookLM-Unified-API/channels/{official_rest.py, official_mcp.py}` | 回补 `page_token`、`get_notebook`、`update_notebook`、`get_source`、`wait_source_active`、`create_source_url/text`、`list_sources`、`get_source` 及 `tools/call` 传输异常捕获补丁 |
+| `2026-12-01 19:43:32` | **Stage 3 · 协议收敛** | `Fleet/app/adapters/{official_mcp_client.py, official_api.py}` | 正式安装并委托 `notebooklm-unified-api`：`official_mcp_client.py` `506 → 215` 行（**-291**），`official_api.py` `709 → 579` 行（**-130**），共消除 **421 行**重复官方协议代码 |
+
+### 三仓跨库全量实测验证
+- **`NotebookLM-Unified-API`**：`pytest` **5 / 5 PASSED** (`3.57s`)
+- **`Colab-Cloud-Relay`**：`pytest` **3 / 3 PASSED** (`5.61s`)
+- **`NotebookLM-Fleet`**：`pytest` **31 / 31 PASSED** (`33.26s`)
+- **累计运行时减法净收益**：剥离 + 消除重复代码共 **`3,069` 行**，零接口破坏、零测试回归
+
+---
+
 ## [2026-12-01 19:03:35 +08:00] 批次 02 · 原生常驻服务上线、主控台保活/到期预警雷达与 MV3 一键配对弹窗
 
 ### 精确改动台账

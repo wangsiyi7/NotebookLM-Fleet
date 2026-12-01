@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -12,6 +13,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -74,6 +76,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     await cloud_bridge_engine.recover_interrupted_jobs()
     settings_map = await get_settings_map()
+    if len((settings_map.get("cookie_heartbeat_token") or "").strip()) < 24:
+        await set_settings_map({"cookie_heartbeat_token": secrets.token_hex(24)})
     with contextlib.suppress(OSError):
         ensure_hub_structure(settings_map["drive_hub_root"])
 
@@ -95,7 +99,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await cancel_background_tasks()
 
 
-app = FastAPI(title="NotebookLM-Fleet Control Center", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="NotebookLM-Fleet Control Center", version="0.5.0", lifespan=lifespan)
+
+# Allow local Chrome/Edge MV3 companion extension & localhost origins cleanly for zero-touch keepalive.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^(chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+|http://127\.0\.0\.1(:\d+)?|http://localhost(:\d+)?)$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Fleet-Heartbeat-Token"],
+)
 
 app.include_router(accounts_router)
 app.include_router(inventory_router)
@@ -128,8 +141,11 @@ async def serve_notebook_subpage(notebook_id: int) -> FileResponse:
 
 @app.get("/learn")
 async def serve_learn_lab() -> FileResponse:
+    learn_doc = get_resource_path("docs/learn/index.html")
+    if not learn_doc.exists():
+        raise HTTPException(status_code=404, detail="Interactive learning lab static asset not found")
     return FileResponse(
-        get_resource_path("web/learn.html"),
+        learn_doc,
         headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
     )
 

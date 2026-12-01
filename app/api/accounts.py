@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import secrets
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from ..adapters import browser_takeover, nlm_py_adapter, official_api
 from ..config import get_chrome_profile_dir
-from ..core.quota_poller import poll_all_accounts, poll_one_account
+from ..core.quota_poller import clear_refresh_cooldown, poll_all_accounts, poll_one_account
 from ..db import (
     TIER_LIMITS,
     execute,
@@ -24,6 +26,7 @@ from ..db import (
     get_accounts_with_latest_quota,
     get_settings_map,
     next_cdp_port,
+    set_settings_map,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +64,102 @@ class OpenBrowserRequest(BaseModel):
 
 class ImportCookiesRawRequest(BaseModel):
     raw_input: str
+
+
+class CookieHeartbeatRequest(BaseModel):
+    email: str | None = None
+    alias: str | None = None
+    authuser: int = Field(default=0, ge=0, le=20)
+    cookies: list[dict[str, Any]]
+    source: str = "mv3_extension"
+
+
+def _ensure_localhost(request: Request) -> None:
+    host = request.client.host if request.client else ""
+    if host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        raise HTTPException(status_code=403, detail="Cookie heartbeat endpoint is restricted to localhost only")
+
+
+async def _get_or_create_heartbeat_token() -> str:
+    settings = await get_settings_map()
+    token = (settings.get("cookie_heartbeat_token") or "").strip()
+    if len(token) >= 24:
+        return token
+    token = secrets.token_hex(24)
+    await set_settings_map({"cookie_heartbeat_token": token})
+    return token
+
+
+@router.get("/heartbeat-config")
+async def get_heartbeat_config(request: Request) -> dict[str, Any]:
+    """Localhost-only config payload for pairing the Chrome/Edge MV3 keepalive extension."""
+    _ensure_localhost(request)
+    token = await _get_or_create_heartbeat_token()
+    accounts = await fetch_all("SELECT id, alias, email, tier, enabled FROM accounts ORDER BY id ASC")
+    return {
+        "endpoint": "/api/accounts/cookie-heartbeat",
+        "token": token,
+        "accounts": accounts,
+    }
+
+
+@router.post("/cookie-heartbeat")
+async def receive_cookie_heartbeat(body: CookieHeartbeatRequest, request: Request) -> dict[str, Any]:
+    """Receive passive fresh cookies from the local Chrome/Edge MV3 companion extension."""
+    _ensure_localhost(request)
+    expected = await _get_or_create_heartbeat_token()
+    provided = (request.headers.get("x-fleet-heartbeat-token") or "").strip()
+    if not provided or not secrets.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Fleet-Heartbeat-Token")
+
+    acct = None
+    clean_email = (body.email or "").strip().lower()
+    clean_alias = (body.alias or "").strip()
+    if clean_email:
+        acct = await fetch_one("SELECT * FROM accounts WHERE lower(email) = ?", (clean_email,))
+    if acct is None and clean_alias:
+        acct = await fetch_one(
+            "SELECT * FROM accounts WHERE alias = ? OR nlm_profile = ?", (clean_alias, clean_alias)
+        )
+    if acct is None:
+        raise HTTPException(status_code=404, detail="未匹配到对应账号，请先在控制面板登记该 Gmail 或核对 alias")
+
+    if not browser_takeover._cookies_have_valid_session(body.cookies):
+        raise HTTPException(
+            status_code=422,
+            detail="推送的 Cookie 缺少有效的 SID + notebook.google.com OSID，已拒绝覆盖现有会话",
+        )
+
+    try:
+        saved = nlm_py_adapter.import_cookies_into_profile(
+            acct["nlm_profile"],
+            body.cookies,
+            email=acct["email"],
+            authuser=body.authuser,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    clear_refresh_cooldown(int(acct["id"]))
+    now_str = datetime.now().isoformat(timespec="seconds")
+    await execute(
+        "UPDATE accounts SET nlm_auth_status = 'ok', updated_at = datetime('now', 'localtime') WHERE id = ?",
+        (acct["id"],),
+    )
+    await set_settings_map(
+        {
+            "last_cookie_heartbeat_at": now_str,
+            "last_cookie_heartbeat_alias": str(acct["alias"]),
+        }
+    )
+    return {
+        "ok": True,
+        "account_id": acct["id"],
+        "alias": acct["alias"],
+        "source": body.source,
+        "heartbeat_at": now_str,
+        "saved": saved,
+    }
 
 
 async def _next_alias(tier: str) -> str:
