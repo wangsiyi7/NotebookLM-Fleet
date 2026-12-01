@@ -1646,7 +1646,129 @@ def test_modular_static_assets_and_storage_backend(
         assert diag["storage_backend"]["library"]["available"] is True
 
         info = client.get("/api/system/info").json()
-        assert info["app_version"] == "0.5.1"
+        assert info["app_version"] == app.version
+
+
+def test_phase4_mv3_extension_autopair_gdrive_rest_backend_and_spec(
+    isolated_env: dict[str, Path],
+) -> None:
+    import httpx
+    from app.api.system import _is_allowed_reveal_path
+    from app.core.storage_backend import (
+        GDriveRestBackend,
+        StorageBackend,
+        create_storage_backend,
+    )
+
+    # 1. Mock Google Drive REST v3 server for GDriveRestBackend CRUD
+    folders: dict[tuple[str, str], str] = {}
+    files_db: dict[str, dict[str, Any]] = {}
+    id_seq = {"n": 0}
+
+    def _next_id(prefix: str) -> str:
+        id_seq["n"] += 1
+        return f"{prefix}_{id_seq['n']}"
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        assert req.headers.get("authorization") == "Bearer fake-drive-token"
+        url = str(req.url)
+        if req.method == "GET" and "/drive/v3/files" in url and "alt=media" not in url:
+            q = req.url.params.get("q", "")
+            # List or find child under parent
+            parent_id = q.split("'")[1]
+            if "name = '" in q:
+                name = q.split("name = '")[1].split("'")[0]
+                if "application/vnd.google-apps.folder" in q:
+                    fid = folders.get((parent_id, name))
+                    out = [{"id": fid, "name": name, "mimeType": "application/vnd.google-apps.folder"}] if fid else []
+                    return httpx.Response(200, json={"files": out})
+                for f in files_db.values():
+                    if f["parent"] == parent_id and f["name"] == name:
+                        return httpx.Response(200, json={"files": [{k: v for k, v in f.items() if k != "content"}]})
+                return httpx.Response(200, json={"files": []})
+            out = [
+                {"id": fid, "name": nm, "mimeType": "application/vnd.google-apps.folder"}
+                for (pid, nm), fid in folders.items()
+                if pid == parent_id
+            ] + [{k: v for k, v in f.items() if k != "content"} for f in files_db.values() if f["parent"] == parent_id]
+            return httpx.Response(200, json={"files": out})
+
+        if req.method == "POST" and "/drive/v3/files" in url and "upload/drive/v3" not in url:
+            body = json.loads(req.content.decode("utf-8"))
+            fid = _next_id("fld")
+            folders[(body["parents"][0], body["name"])] = fid
+            return httpx.Response(200, json={"id": fid})
+
+        if req.method == "POST" and "/upload/drive/v3/files" in url:
+            raw = req.content
+            parts = raw.split(b"\r\n\r\n")
+            meta = json.loads(parts[1].split(b"\r\n--")[0].decode("utf-8"))
+            payload = parts[2].split(b"\r\n--")[0]
+            fid = _next_id("file")
+            files_db[fid] = {
+                "id": fid,
+                "parent": meta["parents"][0],
+                "name": meta["name"],
+                "mimeType": "application/octet-stream",
+                "size": str(len(payload)),
+                "modifiedTime": "2026-12-01T14:30:00Z",
+                "content": payload,
+            }
+            return httpx.Response(200, json={"id": fid})
+
+        if req.method == "PATCH" and "/upload/drive/v3/files/" in url:
+            fid = req.url.path.rsplit("/", 1)[-1]
+            files_db[fid]["content"] = req.content
+            files_db[fid]["size"] = str(len(req.content))
+            return httpx.Response(200, json={"id": fid})
+
+        if req.method == "GET" and "alt=media" in url:
+            fid = req.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(200, content=files_db[fid]["content"])
+
+        return httpx.Response(404, json={"error": "unhandled"})
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(_handler))
+    remote = create_storage_backend(
+        "gdrive_rest_v3",
+        "gdrive://NLM_Hub",
+        access_token_getter=lambda: "fake-drive-token",
+        root_folder_id="hub_root_id",
+        client=mock_client,
+    )
+    assert isinstance(remote, GDriveRestBackend)
+    assert isinstance(remote, StorageBackend)
+    assert remote.is_available() is True
+    with pytest.raises(ValueError):
+        remote.resolve_safe("../secret.json")
+
+    remote.ensure_dir("02_Topics/Alpha")
+    remote.write_bytes_atomic("02_Topics/Alpha/note.md", b"v1-bytes")
+    assert remote.read_bytes("02_Topics/Alpha/note.md") == b"v1-bytes"
+    # Atomic overwrite via PATCH
+    remote.write_bytes_atomic("02_Topics/Alpha/note.md", b"v2-updated")
+    assert remote.read_bytes("02_Topics/Alpha/note.md") == b"v2-updated"
+    entries = remote.list_entries("02_Topics/Alpha")
+    assert len(entries) == 1 and entries[0].name == "note.md" and entries[0].size == len(b"v2-updated")
+
+    with pytest.raises(ValueError):
+        create_storage_backend("invalid_backend_kind", isolated_env["hub"])
+
+    # 2. Heartbeat config returns extension_dir, reveal-path allows browser_extension, diagnostics lists supported_backends
+    with TestClient(app) as client:
+        hb = client.get("/api/accounts/heartbeat-config").json()
+        assert hb["extension_dir"] and Path(hb["extension_dir"]).name == "browser_extension"
+        assert asyncio.run(_is_allowed_reveal_path(Path(hb["extension_dir"]))) is True
+
+        diag = client.get("/api/system/diagnostics").json()
+        assert diag["storage_backend"]["mode"] == "local_drivefs"
+        assert "gdrive_rest_v3" in diag["storage_backend"]["supported_backends"]
+
+    # 3. PyInstaller spec bundles converged ecosystem packages and browser_extension
+    spec_text = Path("build/notebooklm_fleet.spec").read_text(encoding="utf-8")
+    for required in ("notebooklm_unified_api", "colab_cloud_relay", "browser_extension", "docs"):
+        assert required in spec_text
+
 
 
 

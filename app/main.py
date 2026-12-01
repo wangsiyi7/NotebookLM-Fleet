@@ -100,7 +100,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await cancel_background_tasks()
 
 
-app = FastAPI(title="NotebookLM-Fleet Control Center", version="0.5.1", lifespan=lifespan)
+app = FastAPI(title="NotebookLM-Fleet Control Center", version="0.5.2", lifespan=lifespan)
 
 # Allow local Chrome/Edge MV3 companion extension & localhost origins cleanly for zero-touch keepalive.
 app.add_middleware(

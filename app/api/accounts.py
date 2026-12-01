@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from ..adapters import browser_takeover, nlm_py_adapter, official_api
 from ..config import get_chrome_profile_dir
 from ..core.quota_poller import clear_refresh_cooldown, poll_all_accounts, poll_one_account
+from ..core.win_runtime import get_resource_path
 from ..db import (
     TIER_LIMITS,
     execute,
@@ -96,9 +97,11 @@ async def get_heartbeat_config(request: Request) -> dict[str, Any]:
     _ensure_localhost(request)
     token = await _get_or_create_heartbeat_token()
     accounts = await fetch_all("SELECT id, alias, email, tier, enabled FROM accounts ORDER BY id ASC")
+    ext_dir = get_resource_path("browser_extension")
     return {
         "endpoint": "/api/accounts/cookie-heartbeat",
         "token": token,
+        "extension_dir": str(ext_dir) if ext_dir.exists() else "",
         "accounts": accounts,
     }
 

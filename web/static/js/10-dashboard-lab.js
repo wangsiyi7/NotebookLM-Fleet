@@ -67,20 +67,29 @@ async function openKeepaliveGuideModal(){
   try{
     const cfg = await api("/api/accounts/heartbeat-config");
     const token = cfg.token || "";
-    showModal(`<h3>MV3 浏览器自动保活伴生扩展（零手动续期）</h3>
-      <p class="hint" style="margin-bottom:10px">原理：借用你日常 Chrome / Edge 原生 Cookie 轮换机制，每 20 分钟向本机 <span class="mono">127.0.0.1:8765</span> 静默同步最新会话，无数据库锁、无风控掉线。</p>
+    const extDir = cfg.extension_dir || "";
+    const encExt = encodeURIComponent(extDir);
+    showModal(`<h3>MV3 浏览器自动保活伴生扩展（装完零点击自动配对）</h3>
+      <p class="hint" style="margin-bottom:10px">原理：借用 Chrome / Edge 原生 Cookie 轮换机制，装完后自动向 <span class="mono">127.0.0.1:8765</span> 配对 Token；除每 20 分钟定时同步外，检测到 Google 轮换 SID/OSID 后 60 秒内自动防抖推送。</p>
       <div class="form-grid">
-        <label class="full">本机配对 Token（仅限 127.0.0.1 可读，导出时自动脱敏）
+        <label class="full">扩展目录路径（加载已解压扩展时直接选中此目录）
+          <div class="path-row">
+            <input id="mv3ExtDirField" class="mono" readonly value="${esc(extDir)}">
+            ${extDir ? `<button class="btn sm primary" type="button" onclick="revealPath(decodeURIComponent('${encExt}'))">📂 打开扩展目录</button>` : ""}
+            ${extDir ? `<button class="btn sm" type="button" onclick="copyTextValue(decodeURIComponent('${encExt}'))">📋 复制路径</button>` : ""}
+          </div>
+        </label>
+        <label class="full">本机配对 Token（扩展装完将自动读取，仅限 127.0.0.1 可读）
           <div class="path-row">
             <input id="mv3TokenField" class="mono" readonly value="${esc(token)}">
-            <button class="btn sm primary" type="button" onclick="copyMv3Token()">复制 Token</button>
+            <button class="btn sm" type="button" onclick="copyMv3Token()">复制 Token</button>
           </div>
         </label>
         <div class="full" style="font-size:12.5px;line-height:1.65;padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--line)">
-          <b>30 秒安装步骤：</b><br>
+          <b>20 秒零手工安装步骤：</b><br>
           1. 在 Chrome 打开 <span class="mono">chrome://extensions/</span>（Edge 打开 <span class="mono">edge://extensions/</span>），开启右上角「开发者模式」；<br>
-          2. 点击「加载已解压的扩展程序」，选中仓库下的 <span class="mono">browser_extension</span> 文件夹；<br>
-          3. 点开扩展图标，点击「自动配对」核对邮箱后点击「保存并同步」即可永久自动保活。
+          2. 点击「加载已解压的扩展程序」，选中上方 <span class="mono">browser_extension</span> 目录（可点「打开扩展目录」直达）；<br>
+          3. <b>装完瞬间即自动配对主号并完成首次同步</b>；如该浏览器配置对应副号（ultra-2 / ultra-3），点开扩展图标在下拉列表切换账号后点「保存并同步」即可。
         </div>
       </div>
       <div class="modal-actions">

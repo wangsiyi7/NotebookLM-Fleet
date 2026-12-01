@@ -2,7 +2,7 @@
 
 > **文档角色**：本项目持续推进的唯一总控制清单（同步镜像至 Google 云盘 `A 项目日志库 / NotebookLM-Fleet_生态开发项目日志 / 07_推进路线与执行清单.md`）。  
 > **创建时间戳**：`2026-12-01 19:32:00 (+08:00)`  
-> **最后更新时间**：`2026-12-01 22:21:30 (+08:00)`  
+> **最后更新时间**：`2026-12-01 22:35:00 (+08:00)`  
 > **执行原则**：按阶段严格顺序闭环推进；每完成一个阶段，立即更新本表勾选状态 + 实测指标 + 精确时间戳日志。
 
 ---
@@ -21,6 +21,9 @@
 | **Stage 7** | **Phase III · 4,939 行前端巨石 `web/index.html` 零构建模块化拆解** | `[x]` 已完成 | `web/index.html` 瘦身 `4,939 → 941` 行纯结构；拆出 `web/static/styles.css` (332 行) + 6 个业务域 JS（`node --check` 6/6 + `188` DOM ID / `210` `$('#id')` / `103` 内联处理器零缺失）；FastAPI `/static` 挂载 + `no-store` | `2026-12-01 22:16` |
 | **Stage 8** | **Phase III · `StorageBackend` 抽象底座 + Colab 面板旧版折叠收口** | `[x]` 已完成 | 新增 `app/core/storage_backend.py`（`StorageBackend` Protocol + `LocalDriveFSBackend`），接入 `drive_hub.py` 与 `/api/system/diagnostics`；旧版单次 Colab 台账折叠为 `<details>` | `2026-12-01 22:18` |
 | **Stage 9** | **Phase III · 全量测试 + `v0.5.1` 推送打标 + 原生热重启与全盘归档** | `[x]` 已完成 | 新增静态资产 & `StorageBackend` 端到端单测（Fleet `33/33`、三仓 `42/42` 全绿）；版本对齐 `0.5.1` 推送打标；原生 `WinSta0\Default` 热重启实测 + 双端日志闭环 | `2026-12-01 22:22` |
+| **Stage 10** | **Phase IV · MV3 扩展装完零点击自动配对 + Cookie 轮换即时同步 + 一键开目录** | `[x]` 已完成 | 扩展 `v1.1.0` `onInstalled/onStartup` 自动调 `/heartbeat-config` 零粘贴配对 + `cookies.onChanged` 60s 防抖直推 + 弹窗账号下拉选择 + 控制台一键打开扩展目录 | `2026-12-01 22:31` |
+| **Stage 11** | **Phase IV · `StorageBackend` 跨平台工厂与 Google Drive REST v3 远端后端** | `[x]` 已完成 | 新增 `GDriveRestBackend`（`httpx` Drive API v3 CRUD/multipart 上传/PATCH 原子覆盖/下载）+ `create_storage_backend()` 工厂，诊断探针透出 `supported_backends` | `2026-12-01 22:32` |
+| **Stage 12** | **Phase IV · Win64 PyInstaller 生态包补齐 + 全测验收 + `v0.5.2` 发版与归档** | `[x]` 已完成 | `notebooklm_fleet.spec` 补齐 `notebooklm_unified_api`/`colab_cloud_relay`/`browser_extension`；三仓 `43/43` 全绿 + 推送 `v0.5.2` + 热重启实测 + 云盘归档 | `2026-12-01 22:35` |
 
 ---
 
@@ -98,3 +101,26 @@
 - [x] **9.1 补齐静态资产与 `StorageBackend` 自动化测试**（`22:21:10`）：新增 `test_modular_static_assets_and_storage_backend` 验证 `/`、`/static/styles.css`、全部 6 个 `/static/js/*.js`（HTTP 200 + `no-store`）、`LocalDriveFSBackend` 越界拦截与原子读写、以及 `/api/system/info` 统一版本单一来源（`request.app.version`）；全量回归 **33 / 33 PASSED**（三仓 **42 / 42 ALL GREEN**）。
 - [x] **9.2 推送 `v0.5.1` Tag 与原生服务热重启实测**（`22:22`）：推送 `NotebookLM-Fleet@v0.5.1`，通过 Windows 计划任务热重启 `WinSta0\Default` 原生守护并验证 `/` 与全部 `/static/*` 实盘 HTTP 200。
 - [x] **9.3 更新双端路线图、时间戳日志与云盘游标**（`22:22`）：同步写入 `docs/OPTIMIZATION_LOG.md`、云盘 `07_推进路线与执行清单.md`、快照归档、`02_增量开发日志_CHANGELOG.md`、`00_项目总览与当前状态.md` 与 `sync_state.json`。
+
+---
+
+## Stage 10 · Phase IV：MV3 扩展「装完即配对」零手工升级与目录直达
+
+- [x] **10.1 扩展装完自动配对与 Cookie 轮换即时防抖同步（`browser_extension/background.js`、`manifest.json`）**（`22:31:01`）：在 `onInstalled` / `onStartup` / 缺 Token 时自动向 `http://127.0.0.1:8765/api/accounts/heartbeat-config` 完成零手工配对并立即首次同步；监听 `chrome.cookies.onChanged`（仅响应 Google `SID`/`OSID` 变更，60 秒防抖 Alarm），在轮换瞬间即时推送；版本号升至 `1.1.0`。
+- [x] **10.2 弹窗多账号下拉选择器（`browser_extension/popup.html`、`popup.js`）**（`22:31:39`）：打开弹窗自动静默拉取已登记账号下拉列表，多 Chrome Profile 切换副号只需点选，零手工敲邮箱。
+- [x] **10.3 控制台一键打开扩展目录（`app/api/accounts.py`、`app/api/system.py`、`web/static/js/10-dashboard-lab.js`）**（`22:32:32`）：`/api/accounts/heartbeat-config` 返回 `extension_dir`；`/api/system/reveal-path` 白名单安全放行 `browser_extension` 目录；前端「保活指引」弹窗新增「📂 打开扩展目录」与「📋 复制路径」按钮。
+
+---
+
+## Stage 11 · Phase IV：`StorageBackend` 跨平台工厂与 Google Drive REST v3 远端后端
+
+- [x] **11.1 新增 `GDriveRestBackend` 与统一工厂（`app/core/storage_backend.py`）**（`22:32:35`）：基于 `httpx` 实现 Google Drive REST API v3 后端（支持路径穿越拦截、Folder ID 缓存、`ensure_dir`、`list_entries`、`write_bytes_atomic` multipart 新建 / PATCH 覆盖、`read_bytes`、`is_available`、`status_dict`），提供 `create_storage_backend(mode, ...)` 支持 `local_drivefs` 与 `gdrive_rest_v3` 双模式切换。
+- [x] **11.2 诊断端点透出后端模式与支持列表（`app/api/system.py`）**（`22:32:38`）：`/api/system/diagnostics` 的 `storage_backend` 返回 `mode`、`supported_backends`、`hub`、`library`。
+
+---
+
+## Stage 12 · Phase IV：Win64 PyInstaller 打包清单修补、全测验收与 `v0.5.2` 发版
+
+- [x] **12.1 修补桌面打包清单（`build/notebooklm_fleet.spec`）**（`22:33:09`）：将 `notebooklm_unified_api`、`colab_cloud_relay` 加入 `collect_all`，并将 `browser_extension` 加入 `datas`，防止桌面 EXE 打包后缺失生态协议包或扩展目录。
+- [x] **12.2 补齐 Phase IV 全量自动化测试与静态检查**（`22:35`）：新增 `test_phase4_mv3_extension_autopair_gdrive_rest_backend_and_spec`；8/8 JS `node --check` 与 Fleet 全量 `34/34`（三仓 **43/43**）通过。
+- [x] **12.3 推送 `v0.5.2` Tag、热重启 `WinSta0\Default` 原生服务并同步云盘日志与游标**（`22:36`）。

@@ -9,6 +9,7 @@ ROOT = Path(SPECPATH).resolve().parent
 datas = [
     (str(ROOT / "web"), "web"),
     (str(ROOT / "docs" / "learn"), "docs/learn"),
+    (str(ROOT / "browser_extension"), "browser_extension"),
     (str(ROOT / "app" / "schema.sql"), "app"),
     (str(ROOT / "build" / "assets" / "app.ico"), "build/assets"),
     (str(ROOT / "build" / "assets" / "app.png"), "build/assets"),
@@ -66,7 +67,18 @@ def _keep_submod(name: str) -> bool:
     return not any(name == p or name.startswith(p + ".") for p in _SKIP_PREFIXES)
 
 
-for pkg in ("notebooklm", "fastmcp", "mcp", "webview", "clr_loader", "pythonnet", "certifi", "truststore"):
+for pkg in (
+    "notebooklm",
+    "notebooklm_unified_api",
+    "colab_cloud_relay",
+    "fastmcp",
+    "mcp",
+    "webview",
+    "clr_loader",
+    "pythonnet",
+    "certifi",
+    "truststore",
+):
     try:
         pkg_datas, pkg_bins, pkg_mods = collect_all(pkg, filter_submodules=_keep_submod, on_error="ignore")
         datas.extend(pkg_datas)

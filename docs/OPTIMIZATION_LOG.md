@@ -4,6 +4,25 @@
 
 ---
 
+## [2026-12-01 22:35:00 +08:00] 批次 06 · Phase IV 闭环（MV3 扩展装完自动配对与轮换即时直推 + Google Drive REST v3 远端后端 + PyInstaller 生态包补齐 + v0.5.2 发版）
+
+### 精确改动台账
+
+| 时间戳 (+08:00) | 阶段 / 仓库 | 改动文件 | 核心优化内容 |
+| :--- | :--- | :--- | :--- |
+| `2026-12-01 22:31:01` | **Stage 10.1 · 扩展零点击配对** | `browser_extension/{manifest.json, background.js}` | 扩展升 `v1.1.0`；`onInstalled`/`onStartup` 新增 `autoPairIfNeeded()` 自动对接 `127.0.0.1:8765/api/accounts/heartbeat-config` 并立即首次同步；新增 `chrome.cookies.onChanged`（Google `SID`/`OSID` 变更 60s Alarm 防抖直推） |
+| `2026-12-01 22:31:39` | **Stage 10.2 · 弹窗账号下拉** | `browser_extension/{popup.html, popup.js}` | 新增 `#accountPicker` 下拉列表并在打开弹窗时静默拉取登记账号，副号 Profile 切换零手敲邮箱 |
+| `2026-12-01 22:32:32` | **Stage 10.3 · 一键开扩展目录** | `app/api/accounts.py`、`app/api/system.py`、`web/static/js/10-dashboard-lab.js` | `/api/accounts/heartbeat-config` 返回 `extension_dir`；`/api/system/reveal-path` 白名单安全放行 `browser_extension`；前端保活弹窗提供一键「打开扩展目录 / 复制路径」 |
+| `2026-12-01 22:32:38` | **Stage 11 · Drive REST v3 后端** | `app/core/storage_backend.py`、`app/api/system.py` | 新增 `GDriveRestBackend`（`httpx` Drive API v3 CRUD/multipart 新建/PATCH 覆盖/下载 + 路径穿越拦截）与 `create_storage_backend()` 双模式工厂；诊断探针输出 `mode` 与 `supported_backends` |
+| `2026-12-01 22:33:14` | **Stage 12 · 打包清单 & 单测** | `build/notebooklm_fleet.spec`、`tests/test_windows_and_bridge.py`、`pyproject.toml`、`app/main.py` | 补齐 `notebooklm_unified_api`、`colab_cloud_relay`、`browser_extension` 进 PyInstaller spec；新增 Phase IV 端到端单测，版本升至 `0.5.2` |
+
+### 实测验证
+- **全量 JS 语法检查**：`node --check` **8 / 8 PASSED**（6 Web 域 JS + 2 MV3 扩展 JS），`manifest.json` 校验通过，PII 零泄露
+- **`NotebookLM-Fleet`**：`pytest` **34 / 34 PASSED**
+- **三仓累计全量测试**：`NotebookLM-Unified-API (6/6)` + `Colab-Cloud-Relay (3/3)` + `NotebookLM-Fleet (34/34)` = **43 / 43 ALL GREEN**
+
+---
+
 ## [2026-12-01 22:21:10 +08:00] 批次 05 · Phase III 闭环（4,939 行前端巨石模块化拆解 + StorageBackend 抽象底座 + v0.5.1 发版）
 
 ### 精确改动台账

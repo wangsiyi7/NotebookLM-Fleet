@@ -15,11 +15,12 @@ from pydantic import BaseModel, Field
 from ..adapters import browser_takeover
 from ..config import get_data_dir, get_db_path
 from ..core.drive_hub import ensure_hub_structure
-from ..core.storage_backend import get_default_storage_backend
+from ..core.storage_backend import SUPPORTED_STORAGE_BACKENDS, get_default_storage_backend
 from ..core.win_runtime import (
     NonInteractiveDesktopError,
     detect_google_drive_mounts,
     get_current_desktop_name,
+    get_resource_path,
     is_frozen,
     is_interactive_desktop,
     pick_folder_native,
@@ -143,7 +144,10 @@ async def _is_allowed_reveal_path(target: Path) -> bool:
     resolved = target.resolve()
     if is_sensitive_path(resolved):
         return False
-    allowed_bases: list[Path] = [get_data_dir().resolve()]
+    allowed_bases: list[Path] = [
+        get_data_dir().resolve(),
+        get_resource_path("browser_extension").resolve(),
+    ]
     roots = await get_allowed_roots()
     for info in roots.values():
         if info.get("path"):
@@ -323,8 +327,10 @@ async def get_system_diagnostics(request: Request) -> dict[str, Any]:
         "colab_relay_mounted": colab_relay_mounted,
         "legacy_colab_routes_deprecated": True,
         "storage_backend": {
+            "mode": (settings.get("storage_backend_mode") or "local_drivefs").strip() or "local_drivefs",
             "kind": hub_backend_status["kind"],
             "available": hub_backend_status["available"],
+            "supported_backends": list(SUPPORTED_STORAGE_BACKENDS),
             "hub": hub_backend_status,
             "library": lib_backend_status,
         },
