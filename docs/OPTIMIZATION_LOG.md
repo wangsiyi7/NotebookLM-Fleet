@@ -4,6 +4,25 @@
 
 ---
 
+## [2026-12-01 22:21:10 +08:00] 批次 05 · Phase III 闭环（4,939 行前端巨石模块化拆解 + StorageBackend 抽象底座 + v0.5.1 发版）
+
+### 精确改动台账
+
+| 时间戳 (+08:00) | 阶段 / 仓库 | 改动文件 | 核心优化内容 |
+| :--- | :--- | :--- | :--- |
+| `2026-12-01 22:14:30` | **Stage 7 · 静态挂载** | `app/main.py`、`build/notebooklm_fleet.spec` | 挂载 `/static` (`web/static`) 并增加 `_no_cache_static_middleware` 强制 `Cache-Control: no-store`；更新 PyInstaller spec 纳入 `docs/learn` 与 `web/static` |
+| `2026-12-01 22:15:10` | **Stage 7 · 样式抽离** | `web/static/styles.css`、`web/index.html` | 抽离 332 行内联 CSS 至独立样式表，保持零 CDN、零前端构建工具链 |
+| `2026-12-01 22:16:00` | **Stage 7 · JS 域拆分** | `web/static/js/{00-core-workspace,10-dashboard-lab,20-tabs-ledger,30-notebooks-studio,40-bridge-desktop,50-colab-relay}.js`、`web/index.html` | `web/index.html` 从 **4,939 行瘦身至 941 行**纯语义结构；6 个业务域 JS 全部通过 `node --check` 与 `188` ID / `210` `$('#id')` / `103` 内联处理器零缺失静态审计 |
+| `2026-12-01 22:18:34` | **Stage 8 · 存储抽象 & UI 收口** | `app/core/storage_backend.py`、`app/core/drive_hub.py`、`app/api/system.py`、`web/index.html` | 新增 `StorageBackend` Protocol + `LocalDriveFSBackend`（越界防护 + 原子写）并接入 `drive_hub.py` 与 `/api/system/diagnostics`；同步将 `/api/system/info` 版本号统一至 `request.app.version`；旧版单次 Colab 台账折叠为 `<details>` |
+| `2026-12-01 22:21:10` | **Stage 9 · 验收与发版** | `tests/test_windows_and_bridge.py`、`pyproject.toml`、`app/main.py`、`docs/EXECUTION_ROADMAP.md` | 新增 `test_modular_static_assets_and_storage_backend`，版本升至 `0.5.1`，Fleet 全量 `33/33 PASSED`（三仓 **42/42 ALL GREEN**） |
+
+### 实测验证
+- **前端模块化静态审计**：`node --check` **6 / 6 PASSED**；`HTML IDs: 188`，`JS $('#id') refs: 210`，`HTML inline handlers: 103`，缺失项 **0**
+- **`NotebookLM-Fleet`**：`pytest` **33 / 33 PASSED** (`17.02s`)
+- **三仓累计全量测试**：`NotebookLM-Unified-API (6/6)` + `Colab-Cloud-Relay (3/3)` + `NotebookLM-Fleet (33/33)` = **42 / 42 ALL GREEN**
+
+---
+
 ## [2026-12-01 22:10:10 +08:00] 批次 04 · Phase II 闭环（上游补丁单测 + Studio 断点续轮询防双倍耗额 + 三仓语义化发版打 Tag）
 
 ### 精确改动台账

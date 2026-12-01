@@ -8,6 +8,7 @@ ROOT = Path(SPECPATH).resolve().parent
 
 datas = [
     (str(ROOT / "web"), "web"),
+    (str(ROOT / "docs" / "learn"), "docs/learn"),
     (str(ROOT / "app" / "schema.sql"), "app"),
     (str(ROOT / "build" / "assets" / "app.ico"), "build/assets"),
     (str(ROOT / "build" / "assets" / "app.png"), "build/assets"),

@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .storage_backend import LocalDriveFSBackend
+
 _INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
@@ -53,12 +55,7 @@ def ensure_topic_folders(hub_root: str | Path, topic_name: str) -> dict[str, Pat
 
 def resolve_safe_subpath(root: str | Path, subpath: str = "") -> Path:
     """Resolve a user-supplied subpath strictly within root (prevents path traversal)."""
-    base = Path(root).resolve()
-    rel = (subpath or "").lstrip("/\\")
-    target = (base / rel).resolve() if rel else base
-    if target != base and not target.is_relative_to(base):
-        raise ValueError("禁止访问根目录以外的路径")
-    return target
+    return LocalDriveFSBackend(root).resolve_safe(subpath)
 
 
 def list_directory(root: str | Path, subpath: str = "") -> dict[str, Any]:

@@ -310,7 +310,7 @@ def test_bridge_and_system_routes_e2e(
         r_sys = client.get("/api/system/info")
         assert r_sys.status_code == 200
         sys_data = r_sys.json()
-        assert sys_data["app_version"] == "0.4.0"
+        assert sys_data["app_version"] == app.version
         assert sys_data["desktop_mode"] is False
 
         r_win_bad = client.post("/api/system/open-window", json={"path": "//evil.example.com"})
@@ -440,7 +440,7 @@ def test_desktop_isolation_cmd_login_and_persistence(
     with TestClient(app) as client:
         r_sys = client.get("/api/system/info")
         assert r_sys.status_code == 200
-        assert r_sys.json()["app_version"] == "0.4.0"
+        assert r_sys.json()["app_version"] == app.version
         assert "interactive_desktop" in r_sys.json()
 
         r_acct = client.post(
@@ -1587,6 +1587,67 @@ def test_studio_resumable_task_skips_regeneration_and_retries_403_download(
     assert calls["wait"] == [("nb-resume-1", "remote-tid-999")]
     assert calls["healed"] == 1
     assert calls["download"] == 2
+
+
+def test_modular_static_assets_and_storage_backend(
+    isolated_env: dict[str, Path],
+) -> None:
+    from app.core.storage_backend import (
+        LocalDriveFSBackend,
+        StorageBackend,
+        get_default_storage_backend,
+    )
+
+    # 1. StorageBackend Protocol conformance, path-traversal guard, atomic write & list
+    backend = get_default_storage_backend(isolated_env["hub"])
+    assert isinstance(backend, LocalDriveFSBackend)
+    assert isinstance(backend, StorageBackend)
+    assert backend.kind == "local_drivefs"
+    assert backend.is_available() is True
+
+    with pytest.raises(ValueError):
+        backend.resolve_safe("../escape.txt")
+
+    sub_dir = backend.ensure_dir("01_Inbox/unit_test")
+    assert sub_dir.is_dir()
+    written = backend.write_bytes_atomic("01_Inbox/unit_test/hello.txt", b"fleet-v0.5.1")
+    assert written.exists()
+    assert backend.read_bytes("01_Inbox/unit_test/hello.txt") == b"fleet-v0.5.1"
+    entries = backend.list_entries("01_Inbox/unit_test")
+    assert len(entries) == 1
+    assert entries[0].name == "hello.txt"
+    assert entries[0].size == len(b"fleet-v0.5.1")
+
+    # 2. Modular zero-build static assets + Cache-Control: no-store + diagnostics storage_backend
+    expected_static = [
+        "/static/styles.css",
+        "/static/js/00-core-workspace.js",
+        "/static/js/10-dashboard-lab.js",
+        "/static/js/20-tabs-ledger.js",
+        "/static/js/30-notebooks-studio.js",
+        "/static/js/40-bridge-desktop.js",
+        "/static/js/50-colab-relay.js",
+    ]
+    with TestClient(app) as client:
+        r_index = client.get("/")
+        assert r_index.status_code == 200
+        html = r_index.text
+        for asset in expected_static:
+            assert asset in html
+            r_asset = client.get(asset)
+            assert r_asset.status_code == 200, f"{asset} returned {r_asset.status_code}"
+            assert len(r_asset.text) > 100
+            assert "no-store" in (r_asset.headers.get("cache-control") or "").lower()
+
+        diag = client.get("/api/system/diagnostics").json()
+        assert diag["storage_backend"]["kind"] == "local_drivefs"
+        assert diag["storage_backend"]["available"] is True
+        assert diag["storage_backend"]["hub"]["available"] is True
+        assert diag["storage_backend"]["library"]["available"] is True
+
+        info = client.get("/api/system/info").json()
+        assert info["app_version"] == "0.5.1"
+
 
 
 

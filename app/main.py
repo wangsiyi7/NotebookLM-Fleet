@@ -12,9 +12,10 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .adapters import nlm_py_adapter, official_api
@@ -99,7 +100,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await cancel_background_tasks()
 
 
-app = FastAPI(title="NotebookLM-Fleet Control Center", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="NotebookLM-Fleet Control Center", version="0.5.1", lifespan=lifespan)
 
 # Allow local Chrome/Edge MV3 companion extension & localhost origins cleanly for zero-touch keepalive.
 app.add_middleware(
@@ -121,6 +122,19 @@ app.include_router(colab_router)
 app.include_router(system_router)
 if _create_colab_relay_router is not None:
     app.include_router(_create_colab_relay_router(prefix="/api/colab-relay"))
+
+_STATIC_DIR = get_resource_path("web/static")
+if _STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
+
+@app.middleware("http")
+async def _no_cache_static_middleware(request: Request, call_next: Any) -> Any:
+    resp = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        resp.headers["Pragma"] = "no-cache"
+    return resp
 
 
 @app.get("/")

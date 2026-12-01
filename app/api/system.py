@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from ..adapters import browser_takeover
 from ..config import get_data_dir, get_db_path
 from ..core.drive_hub import ensure_hub_structure
+from ..core.storage_backend import get_default_storage_backend
 from ..core.win_runtime import (
     NonInteractiveDesktopError,
     detect_google_drive_mounts,
@@ -62,7 +63,7 @@ async def get_system_info(request: Request) -> dict[str, Any]:
         "arch": platform.machine(),
         "python": platform.python_version(),
         "is_frozen": is_frozen(),
-        "app_version": "0.4.0",
+        "app_version": request.app.version,
         "desktop_mode": ctrl is not None,
         "desktop_name": get_current_desktop_name(),
         "interactive_desktop": is_interactive_desktop(),
@@ -249,6 +250,17 @@ async def get_system_diagnostics(request: Request) -> dict[str, Any]:
 
     settings = await get_settings_map()
     hub_root = (settings.get("drive_hub_root") or "").strip()
+    lib_root = (settings.get("drive_library_root") or "").strip()
+    hub_backend_status = (
+        get_default_storage_backend(hub_root).status_dict()
+        if hub_root
+        else {"kind": "local_drivefs", "root": "", "available": False}
+    )
+    lib_backend_status = (
+        get_default_storage_backend(lib_root).status_dict()
+        if lib_root
+        else {"kind": "local_drivefs", "root": "", "available": False}
+    )
     backups_count = 0
     latest_backup: str | None = None
     if hub_root:
@@ -310,6 +322,12 @@ async def get_system_diagnostics(request: Request) -> dict[str, Any]:
         "desktop_name": get_current_desktop_name(),
         "colab_relay_mounted": colab_relay_mounted,
         "legacy_colab_routes_deprecated": True,
+        "storage_backend": {
+            "kind": hub_backend_status["kind"],
+            "available": hub_backend_status["available"],
+            "hub": hub_backend_status,
+            "library": lib_backend_status,
+        },
         "session_keepalive": {
             "proactive_refresh_hours": int(settings.get("proactive_refresh_hours") or 4),
             "heartbeat_token_configured": bool((settings.get("cookie_heartbeat_token") or "").strip()),

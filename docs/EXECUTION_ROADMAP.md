@@ -2,7 +2,7 @@
 
 > **文档角色**：本项目持续推进的唯一总控制清单（同步镜像至 Google 云盘 `A 项目日志库 / NotebookLM-Fleet_生态开发项目日志 / 07_推进路线与执行清单.md`）。  
 > **创建时间戳**：`2026-12-01 19:32:00 (+08:00)`  
-> **最后更新时间**：`2026-12-01 22:11:00 (+08:00)`  
+> **最后更新时间**：`2026-12-01 22:21:30 (+08:00)`  
 > **执行原则**：按阶段严格顺序闭环推进；每完成一个阶段，立即更新本表勾选状态 + 实测指标 + 精确时间戳日志。
 
 ---
@@ -18,6 +18,9 @@
 | **Stage 4** | **Phase II · 上游测试加固、生态依赖规范与发版准备** | `[x]` 已完成 | `Unified-API` (`6/6`) / `Colab-Cloud-Relay` (`3/3`) 补齐单测；`pyproject.toml` 升 `0.5.0` + `sync_ecosystem_deps.ps1` | `2026-12-01 22:08` |
 | **Stage 5** | **Phase II · 长耗时 Studio 任务断点续轮询状态机（防重启烧双倍额度）** | `[x]` 已完成 | 已提交 `remote_task_id` 恢复时跳过 Phase 1 零重复耗额，直达 Phase 2 轮询与 Phase 3 403 续期重试（`pytest 32/32`） | `2026-12-01 22:10` |
 | **Stage 6** | **Phase II · 三仓语义化发版打 Tag（`v0.5.0`/`v0.1.0`/`v0.1.1`）与全盘归档** | `[x]` 已完成 | **三仓 41/41 全绿** + 三仓 Tag 推送同步 + 原生 `WinSta0\Default` 热更新 + 云盘游标刷新 | `2026-12-01 22:11` |
+| **Stage 7** | **Phase III · 4,939 行前端巨石 `web/index.html` 零构建模块化拆解** | `[x]` 已完成 | `web/index.html` 瘦身 `4,939 → 941` 行纯结构；拆出 `web/static/styles.css` (332 行) + 6 个业务域 JS（`node --check` 6/6 + `188` DOM ID / `210` `$('#id')` / `103` 内联处理器零缺失）；FastAPI `/static` 挂载 + `no-store` | `2026-12-01 22:16` |
+| **Stage 8** | **Phase III · `StorageBackend` 抽象底座 + Colab 面板旧版折叠收口** | `[x]` 已完成 | 新增 `app/core/storage_backend.py`（`StorageBackend` Protocol + `LocalDriveFSBackend`），接入 `drive_hub.py` 与 `/api/system/diagnostics`；旧版单次 Colab 台账折叠为 `<details>` | `2026-12-01 22:18` |
+| **Stage 9** | **Phase III · 全量测试 + `v0.5.1` 推送打标 + 原生热重启与全盘归档** | `[x]` 已完成 | 新增静态资产 & `StorageBackend` 端到端单测（Fleet `33/33`、三仓 `42/42` 全绿）；版本对齐 `0.5.1` 推送打标；原生 `WinSta0\Default` 热重启实测 + 双端日志闭环 | `2026-12-01 22:22` |
 
 ---
 
@@ -72,3 +75,26 @@
 - [x] **6.1 三仓跨库全量回归**（`22:10:10`）：`NotebookLM-Unified-API (6/6)` + `Colab-Cloud-Relay (3/3)` + `NotebookLM-Fleet (32/32)` = **41 / 41 PASSED**。
 - [x] **6.2 三仓推送与语义化 Tag 发布**（`22:11`）：发布 `NotebookLM-Fleet@v0.5.0`、`Colab-Cloud-Relay@v0.1.0`、`NotebookLM-Unified-API@v0.1.1`。
 - [x] **6.3 热重启原生常驻服务与全盘日志刷新**（`22:11`）：更新双端路线图、时间戳日志与云盘游标。
+
+---
+
+## Stage 7 · Phase III：4,939 行前端巨石 `web/index.html` 零构建模块化拆解
+
+- [x] **7.1 FastAPI `/static` 挂载与防缓存头**（`22:14:30`）：在 `app/main.py` 挂载 `web/static` 静态路由并附加 `_no_cache_static_middleware`（`Cache-Control: no-store, no-cache, must-revalidate`），同步更新 `build/notebooklm_fleet.spec` 确保桌面打包包含 `web/static` 与 `docs/learn`。
+- [x] **7.2 拆离全量样式至 `web/static/styles.css`**（`22:15:10`）：将 332 行内联 `<style>` 从 `web/index.html` 完整抽离至 `web/static/styles.css`。
+- [x] **7.3 按业务域拆离 `<script>` 至 6 个 `web/static/js/*.js` 模块**（`22:16:00`）：拆分为 `00-core-workspace.js` (477 行)、`10-dashboard-lab.js` (454 行)、`20-tabs-ledger.js` (533 行)、`30-notebooks-studio.js` (715 行)、`40-bridge-desktop.js` (766 行)、`50-colab-relay.js` (724 行)；`web/index.html` 瘦身为 941 行纯语义 HTML，全部 JS 通过 `node --check` 6/6，静态审计 `188` 个 HTML ID、`210` 处 `$('#id')` 引用与 `103` 个内联事件处理器 100% 零缺失。
+
+---
+
+## Stage 8 · Phase III：`StorageBackend` 抽象底座 + Colab 面板旧版折叠收口
+
+- [x] **8.1 新增并接入 `app/core/storage_backend.py`**（`22:18:34`）：定义 `StorageEntry`、`StorageBackend` Protocol 与 `LocalDriveFSBackend`（含路径穿越防护、原子写入 `.tmp → os.replace`、目录列举），接入 `app/core/drive_hub.py`（`resolve_safe_subpath` 委托）及 `/api/system/diagnostics`（输出 `storage_backend` 实时健康态）。
+- [x] **8.2 前端 Colab 面板视觉减负**（`22:18:32`）：保持 `Colab-Cloud-Relay` 永久插件与云端队列置顶，将旧版单次 Colab 台账折叠为 `<details>` 并柔化兼容单次 `.ipynb` 按钮权重，保留全部 DOM ID 零回归。
+
+---
+
+## Stage 9 · Phase III：全量回归验证、`v0.5.1` 发版与全盘日志归档
+
+- [x] **9.1 补齐静态资产与 `StorageBackend` 自动化测试**（`22:21:10`）：新增 `test_modular_static_assets_and_storage_backend` 验证 `/`、`/static/styles.css`、全部 6 个 `/static/js/*.js`（HTTP 200 + `no-store`）、`LocalDriveFSBackend` 越界拦截与原子读写、以及 `/api/system/info` 统一版本单一来源（`request.app.version`）；全量回归 **33 / 33 PASSED**（三仓 **42 / 42 ALL GREEN**）。
+- [x] **9.2 推送 `v0.5.1` Tag 与原生服务热重启实测**（`22:22`）：推送 `NotebookLM-Fleet@v0.5.1`，通过 Windows 计划任务热重启 `WinSta0\Default` 原生守护并验证 `/` 与全部 `/static/*` 实盘 HTTP 200。
+- [x] **9.3 更新双端路线图、时间戳日志与云盘游标**（`22:22`）：同步写入 `docs/OPTIMIZATION_LOG.md`、云盘 `07_推进路线与执行清单.md`、快照归档、`02_增量开发日志_CHANGELOG.md`、`00_项目总览与当前状态.md` 与 `sync_state.json`。
