@@ -44,9 +44,9 @@ $Settings = New-ScheduledTaskSettingsSet `
     -RestartCount 3 `
     -RestartInterval (New-TimeSpan -Minutes 1)
 
-# 1. Primary AtLogOn daemon task (interactive WinSta0\Default)
-$DaemonArgs = "-m uvicorn app.main:app --host 127.0.0.1 --port $Port"
-$DaemonAction = New-ScheduledTaskAction -Execute $PythonW -Argument $DaemonArgs -WorkingDirectory $RepoRoot
+# 1. Primary AtLogOn daemon task (interactive WinSta0\Default, via watchdog launcher so logs go to data/daemon_*.log)
+$DaemonArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$WatchdogScript`" -Port $Port"
+$DaemonAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $DaemonArgs -WorkingDirectory $RepoRoot
 $DaemonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 
 Register-ScheduledTask `
