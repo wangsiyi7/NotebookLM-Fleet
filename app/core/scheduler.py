@@ -434,6 +434,7 @@ async def _execute_single_task(
         elif task_type in STUDIO_TASKS:
             raw_lang = payload.get("language") or settings.get("default_language") or "zh_Hans"
             gen_title_prefix = topic_name or (nb_row["title"] if nb_row and nb_row.get("title") else "")
+            existing_remote_tid = (task.get("remote_task_id") or "").strip() or None
             try:
                 res, channel_used = await router.generate_and_download(
                     account,
@@ -445,6 +446,7 @@ async def _execute_single_task(
                     later=later,
                     title_prefix=gen_title_prefix,
                     on_started=_on_started,
+                    resume_task_id=existing_remote_tid,
                 )
             except Exception as shared_exc:
                 # Fallback to Drive mirror mode if shared Editor execution failed due to permission/owner limits.

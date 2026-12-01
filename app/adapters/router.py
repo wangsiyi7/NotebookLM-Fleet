@@ -217,6 +217,7 @@ class CapabilityRouter:
         later: bool = False,
         title_prefix: str = "",
         on_started: Any = None,
+        resume_task_id: str | None = None,
     ) -> tuple[dict[str, Any], str]:
         async def _heal_on_download_403() -> bool:
             from ..core.quota_poller import try_self_heal_account_session
@@ -234,5 +235,6 @@ class CapabilityRouter:
             title_prefix=title_prefix,
             on_started=on_started,
             on_download_auth_error=_heal_on_download_403,
+            resume_task_id=resume_task_id,
         )
         return res, "notebooklm_py"

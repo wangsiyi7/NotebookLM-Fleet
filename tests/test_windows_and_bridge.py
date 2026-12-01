@@ -1524,6 +1524,72 @@ def test_session_keepalive_cookie_ranking_heartbeat_and_403_retry(
         assert diag["session_keepalive"]["heartbeat_token_configured"] is True
 
 
+def test_studio_resumable_task_skips_regeneration_and_retries_403_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.adapters import nlm_py_adapter
+
+    calls = {"generate": 0, "wait": [], "download": 0, "healed": 0}
+
+    class FakeArtifacts:
+        async def generate_cinematic_video(self, *args: Any, **kwargs: Any):
+            calls["generate"] += 1
+            return SimpleNamespace(task_id="should-never-be-called", is_scheduled=False)
+
+        async def wait_for_completion(self, nb_id: str, task_id: str, **kwargs: Any):
+            calls["wait"].append((nb_id, task_id))
+            return SimpleNamespace(is_failed=False, is_complete=True, status="complete", task_id=task_id)
+
+        async def download_video(self, nb_id: str, target_path: str, artifact_id: str | None = None):
+            calls["download"] += 1
+            if calls["download"] == 1:
+                raise RuntimeError("Authentication failed (HTTP 403) on lh3.googleusercontent.com")
+            Path(target_path).write_bytes(b"MP4_OK")
+
+    class FakeClientCM:
+        def __init__(self) -> None:
+            self.artifacts = FakeArtifacts()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any):
+            return False
+
+    monkeypatch.setattr(
+        nlm_py_adapter.NotebookLMClient,
+        "from_storage",
+        classmethod(lambda cls, **kw: FakeClientCM()),
+    )
+
+    async def fake_heal() -> bool:
+        calls["healed"] += 1
+        return True
+
+    res = asyncio.run(
+        nlm_py_adapter.generate_and_download(
+            "ultra-1",
+            "nb-resume-1",
+            "cinematic_video",
+            tmp_path,
+            language="zh_Hans",
+            title_prefix="TestResume",
+            on_download_auth_error=fake_heal,
+            resume_task_id="remote-tid-999",
+        )
+    )
+    assert res["status"] == "done"
+    assert res["remote_task_id"] == "remote-tid-999"
+    assert Path(res["local_drive_path"]).read_bytes() == b"MP4_OK"
+    assert calls["generate"] == 0  # Zero duplicate Ultra quota burned!
+    assert calls["wait"] == [("nb-resume-1", "remote-tid-999")]
+    assert calls["healed"] == 1
+    assert calls["download"] == 2
+
+
+
 
 
 

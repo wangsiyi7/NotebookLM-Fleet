@@ -678,6 +678,21 @@ def resolve_studio_language_for_kind(kind: str, language: str | None) -> tuple[s
     return normalized, None
 
 
+_STUDIO_EXT_MAP: dict[str, str] = {
+    "audio": ".m4a",
+    "video": ".mp4",
+    "cinematic_video": ".mp4",
+    "slide_deck": ".pdf",
+    "quiz": ".md",
+    "flashcards": ".md",
+    "infographic": ".png",
+    "report": ".md",
+    "study_guide": ".md",
+    "data_table": ".csv",
+    "mind_map": ".json",
+}
+
+
 async def generate_and_download(
     profile_name: str,
     notebook_id: str,
@@ -691,8 +706,9 @@ async def generate_and_download(
     title_prefix: str = "",
     on_started: Callable[[str, str | None], Any] | None = None,
     on_download_auth_error: Callable[[], Any] | None = None,
+    resume_task_id: str | None = None,
 ) -> dict[str, Any]:
-    """Generate a Studio artifact and download it locally (or defer via later=True)."""
+    """Generate (or resume an already-submitted) Studio artifact and download it locally."""
     resolved_lang, language_note = resolve_studio_language_for_kind(kind, language)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -700,99 +716,95 @@ async def generate_and_download(
     safe_prefix = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (title_prefix or "").strip()).strip(". ")[:60]
     prefix = f"{safe_prefix}_" if safe_prefix else ""
 
-    ext = ".bin"
-    task_id = ""
+    ext = _STUDIO_EXT_MAP.get(kind, ".bin")
+    task_id = (resume_task_id or "").strip()
     is_scheduled = False
 
-    # Phase 1 (locked): submit creation RPC and immediately capture task_id.
-    async with _get_lock(profile_name):
-        async with NotebookLMClient.from_storage(profile=profile_name, keepalive=600.0) as client:
-            if kind == "mind_map":
-                mm = await client.artifacts.generate_mind_map(
-                    notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions
-                )
-                target = out_dir / f"{prefix}mind_map_{stamp}.json"
-                if mm.mind_map is not None:
-                    target.write_text(json.dumps(mm.mind_map, ensure_ascii=False, indent=2), encoding="utf-8")
+    if task_id and kind != "mind_map":
+        # Two-phase resume: skip Phase 1 submission so server restarts never burn double Ultra quota.
+        logger.info("Resuming existing remote Studio task_id=%s for %s (%s)", task_id, profile_name, kind)
+        resume_note = f"已从断点续接云端任务 (task_id={task_id}，零重复耗额)"
+        language_note = f"{language_note} · {resume_note}" if language_note else resume_note
+    else:
+        # Phase 1 (locked): submit creation RPC and immediately capture task_id.
+        async with _get_lock(profile_name):
+            async with NotebookLMClient.from_storage(profile=profile_name, keepalive=600.0) as client:
+                if kind == "mind_map":
+                    mm = await client.artifacts.generate_mind_map(
+                        notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions
+                    )
+                    target = out_dir / f"{prefix}mind_map_{stamp}.json"
+                    if mm.mind_map is not None:
+                        target.write_text(json.dumps(mm.mind_map, ensure_ascii=False, indent=2), encoding="utf-8")
+                    else:
+                        await client.artifacts.download_mind_map(notebook_id, str(target))
+                    return {
+                        "status": "done",
+                        "remote_task_id": mm.note_id or "",
+                        "local_drive_path": str(target),
+                        "title": f"{prefix}mind_map_{stamp}",
+                        "note": None,
+                    }
+
+                if kind == "audio":
+                    gen = await client.artifacts.generate_audio(
+                        notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions, later=later
+                    )
+                elif kind == "video":
+                    gen = await client.artifacts.generate_video(
+                        notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions, later=later
+                    )
+                elif kind == "cinematic_video":
+                    gen = await client.artifacts.generate_cinematic_video(
+                        notebook_id, source_ids=source_ids, language="en", instructions=instructions
+                    )
+                elif kind == "slide_deck":
+                    gen = await client.artifacts.generate_slide_deck(
+                        notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions, later=later
+                    )
+                elif kind == "quiz":
+                    gen = await client.artifacts.generate_quiz(
+                        notebook_id, source_ids=source_ids, instructions=instructions, later=later
+                    )
+                elif kind == "flashcards":
+                    gen = await client.artifacts.generate_flashcards(
+                        notebook_id, source_ids=source_ids, instructions=instructions, later=later
+                    )
+                elif kind == "infographic":
+                    gen = await client.artifacts.generate_infographic(
+                        notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions, later=later
+                    )
+                elif kind == "report":
+                    gen = await client.artifacts.generate_report(
+                        notebook_id,
+                        report_format=ReportFormat.BRIEFING_DOC,
+                        source_ids=source_ids,
+                        language=resolved_lang,
+                        extra_instructions=instructions,
+                        later=later,
+                    )
+                elif kind == "study_guide":
+                    gen = await client.artifacts.generate_study_guide(
+                        notebook_id,
+                        source_ids=source_ids,
+                        language=resolved_lang,
+                        extra_instructions=instructions,
+                        later=later,
+                    )
+                elif kind == "data_table":
+                    gen = await client.artifacts.generate_data_table(
+                        notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions
+                    )
                 else:
-                    await client.artifacts.download_mind_map(notebook_id, str(target))
-                return {
-                    "status": "done",
-                    "remote_task_id": mm.note_id or "",
-                    "local_drive_path": str(target),
-                    "title": f"{prefix}mind_map_{stamp}",
-                    "note": None,
-                }
+                    raise ValueError(f"Unsupported Studio artifact kind: {kind}")
 
-            if kind == "audio":
-                gen = await client.artifacts.generate_audio(
-                    notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions, later=later
-                )
-                ext = ".m4a"
-            elif kind == "video":
-                gen = await client.artifacts.generate_video(
-                    notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions, later=later
-                )
-                ext = ".mp4"
-            elif kind == "cinematic_video":
-                gen = await client.artifacts.generate_cinematic_video(
-                    notebook_id, source_ids=source_ids, language="en", instructions=instructions
-                )
-                ext = ".mp4"
-            elif kind == "slide_deck":
-                gen = await client.artifacts.generate_slide_deck(
-                    notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions, later=later
-                )
-                ext = ".pdf"
-            elif kind == "quiz":
-                gen = await client.artifacts.generate_quiz(
-                    notebook_id, source_ids=source_ids, instructions=instructions, later=later
-                )
-                ext = ".md"
-            elif kind == "flashcards":
-                gen = await client.artifacts.generate_flashcards(
-                    notebook_id, source_ids=source_ids, instructions=instructions, later=later
-                )
-                ext = ".md"
-            elif kind == "infographic":
-                gen = await client.artifacts.generate_infographic(
-                    notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions, later=later
-                )
-                ext = ".png"
-            elif kind == "report":
-                gen = await client.artifacts.generate_report(
-                    notebook_id,
-                    report_format=ReportFormat.BRIEFING_DOC,
-                    source_ids=source_ids,
-                    language=resolved_lang,
-                    extra_instructions=instructions,
-                    later=later,
-                )
-                ext = ".md"
-            elif kind == "study_guide":
-                gen = await client.artifacts.generate_study_guide(
-                    notebook_id,
-                    source_ids=source_ids,
-                    language=resolved_lang,
-                    extra_instructions=instructions,
-                    later=later,
-                )
-                ext = ".md"
-            elif kind == "data_table":
-                gen = await client.artifacts.generate_data_table(
-                    notebook_id, source_ids=source_ids, language=resolved_lang, instructions=instructions
-                )
-                ext = ".csv"
-            else:
-                raise ValueError(f"Unsupported Studio artifact kind: {kind}")
+                task_id = gen.task_id
+                is_scheduled = bool(later or gen.is_scheduled)
 
-            task_id = gen.task_id
-            is_scheduled = bool(later or gen.is_scheduled)
-
-    if on_started and task_id:
-        maybe = on_started(task_id, language_note)
-        if hasattr(maybe, "__await__"):
-            await maybe
+        if on_started and task_id:
+            maybe = on_started(task_id, language_note)
+            if hasattr(maybe, "__await__"):
+                await maybe
 
     if is_scheduled:
         return {

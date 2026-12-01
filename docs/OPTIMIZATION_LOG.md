@@ -4,6 +4,27 @@
 
 ---
 
+## [2026-12-01 22:10:10 +08:00] 批次 04 · Phase II 闭环（上游补丁单测 + Studio 断点续轮询防双倍耗额 + 三仓语义化发版打 Tag）
+
+### 精确改动台账
+
+| 时间戳 (+08:00) | 阶段 / 仓库 | 改动文件 | 核心优化内容 |
+| :--- | :--- | :--- | :--- |
+| `2026-12-01 22:07:33` | **常驻稳定性复测** | `http://127.0.0.1:8765` | 2 小时后无人工干预实测：`interactive=True`、`desktop=Default`、`hb_token=True` 持续稳定在线 |
+| `2026-12-01 22:08:17` | **Stage 4 · Unified-API** | `NotebookLM-Unified-API/tests/test_unified_api.py` | 新增 `test_upstream_rest_and_mcp_patched_methods` 覆盖全部 8 项上游补丁方法（`6/6 PASSED`） |
+| `2026-12-01 22:08:18` | **Stage 4 · Colab-Relay** | `Colab-Cloud-Relay/tests/test_colab_cloud_relay.py` | 新增 `get_baidu_engine_core_source()` AST 与核心符号导出断言（`3/3 PASSED`） |
+| `2026-12-01 22:08:22` | **Stage 4 · 生态规范** | `pyproject.toml`、`scripts/sync_ecosystem_deps.ps1` | 版本号对齐至 `0.5.0`，新增 `[project.optional-dependencies].ecosystem` 依赖组与一键联调绑定脚本 |
+| `2026-12-01 22:09:24` | **Stage 5 · 断点续轮询** | `app/adapters/nlm_py_adapter.py`、`router.py`、`scheduler.py`、`tests/test_windows_and_bridge.py` | 实现 Studio 两阶段断点续接（`resume_task_id`）：重启恢复已提交 `remote_task_id` 的任务跳过 Phase 1 零重复耗额，直达 Phase 2 轮询与 Phase 3 403 续期重试下载，并新增端到端单测（`32/32 PASSED`） |
+| `2026-12-01 22:11:00` | **Stage 6 · 三仓打 Tag** | 三仓 `main` + Tags | 推送语义化发版 Tag：`NotebookLM-Fleet@v0.5.0`、`Colab-Cloud-Relay@v0.1.0`、`NotebookLM-Unified-API@v0.1.1` |
+
+### 三仓全量实测验证
+- **`NotebookLM-Unified-API`**：**6 / 6 PASSED** (`2.90s`)
+- **`Colab-Cloud-Relay`**：**3 / 3 PASSED** (`2.85s`)
+- **`NotebookLM-Fleet`**：**32 / 32 PASSED** (`17.89s`)
+- **总计**：**41 / 41 ALL GREEN**
+
+---
+
 ## [2026-12-01 19:44:26 +08:00] 批次 03 · 三阶段路线图闭环（免手动双守护 + 架构减法 -3,069 行 + 协议层收敛与上游补丁）
 
 ### 精确改动台账
